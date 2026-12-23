@@ -15,7 +15,6 @@
 namespace {
 
 constexpr uint16_t kIntelVendor = 0x8086;
-constexpr uint16_t kDev9560 = 0xA370;
 constexpr uint64_t kDmaCeiling32Bit = 1ULL << 32;
 constexpr uint64_t kDmaCeiling36Bit = 1ULL << 36;
 constexpr uint32_t kFwChunkMax = 32768; /* 8 contiguous pages (<= 128 KiB FH max) */
@@ -93,7 +92,9 @@ size_t ieee80211_hdrlen(const uint8_t *frame, size_t len) {
 } // namespace
 
 IwmDevice::IwmDevice(LogFn log_fn, IwmOptions opt)
-    : _log(std::move(log_fn)), _opt(std::move(opt)) {}
+    : _log(std::move(log_fn)), _opt(std::move(opt)) {
+  _is_8000 = (_opt.device_id == 0x24FDu); /* Intel Wireless-AC 8265 */
+}
 
 IwmDevice::~IwmDevice() { stop(); }
 
@@ -310,7 +311,8 @@ bool IwmDevice::start_hw(std::string &error) {
     error = "prepare_card_hw failed";
     return false;
   }
-  if (!clear_persistence_bit()) {
+  /* The 9000-series persistence bit does not exist on the 8000-series. */
+  if (!_is_8000 && !clear_persistence_bit()) {
     error = "clear_persistence_bit failed";
     return false;
   }
@@ -319,13 +321,15 @@ bool IwmDevice::start_hw(std::string &error) {
     error = "apm_init failed";
     return false;
   }
-  /* 9000-series defaults to MSI-X; force legacy MSI/CSR_INT mode for clean MMIO polling. */
+  /* Both families default to MSI-X; force legacy MSI/CSR_INT mode for clean MMIO polling. */
   if (nic_lock()) {
     write_prph(IWM_UREG_CHICK, IWM_UREG_CHICK_MSI_ENABLE);
     nic_unlock();
   }
   disable_interrupts();
-  setb(IWM_CSR_GP_CNTRL, IWM_CSR_GP_CNTRL_REG_FLAG_RFKILL_WAKE_L1A_EN);
+  if (!_is_8000) {
+    setb(IWM_CSR_GP_CNTRL, IWM_CSR_GP_CNTRL_REG_FLAG_RFKILL_WAKE_L1A_EN);
+  }
   _rfkill = (rd(IWM_CSR_GP_CNTRL) & IWM_CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) == 0;
   return true;
 }
@@ -343,11 +347,20 @@ void IwmDevice::stop_device() {
         delay_us(20);
       }
     }
-    /* Disable MQ-RX RFH DMA */
-    write_prph(IWM_RFH_RXF_DMA_CFG, 0);
-    for (int i = 0; i < 1000; i++) {
-      if (read_prph(IWM_RFH_GEN_STATUS) & IWM_RXF_DMA_IDLE) break;
-      delay_us(10);
+    if (_is_8000) {
+      /* Legacy FH RX channel 0. */
+      wr(IWM_FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+      for (int i = 0; i < 1000; i++) {
+        if (rd(IWM_FH_MEM_RSSR_RX_STATUS_REG) & IWM_FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE) break;
+        delay_us(10);
+      }
+    } else {
+      /* Disable MQ-RX RFH DMA */
+      write_prph(IWM_RFH_RXF_DMA_CFG, 0);
+      for (int i = 0; i < 1000; i++) {
+        if (read_prph(IWM_RFH_GEN_STATUS) & IWM_RXF_DMA_IDLE) break;
+        delay_us(10);
+      }
     }
     nic_unlock();
   }
@@ -438,6 +451,56 @@ bool IwmDevice::nic_rx_mq_init() {
   return true;
 }
 
+bool IwmDevice::nic_rx_legacy_init() {
+  reset_rx_ring();
+
+  /* Legacy 8000 families use 256 x 32-bit free-buffer descriptors, storing
+   * the 4 KiB buffer's physical address >> 8 (256-byte aligned). */
+  auto *free_descs = reinterpret_cast<uint32_t *>(_rx_free.va);
+  for (unsigned i = 0; i < IWM_RX_RING_COUNT; i++) {
+    free_descs[i] = htole32(static_cast<uint32_t>(_rx_bufs[i].pa >> 8));
+  }
+  MemoryBarrier();
+
+  if (!nic_lock()) return false;
+
+  /* Stop RX DMA and wait for channel 0 to become idle. */
+  wr(IWM_FH_MEM_RCSR_CHNL0_CONFIG_REG, 0);
+  for (int i = 0; i < 1000; i++) {
+    if (rd(IWM_FH_MEM_RSSR_RX_STATUS_REG) & IWM_FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE) break;
+    delay_us(10);
+  }
+
+  /* Reset and flush pointers. */
+  wr(IWM_FH_MEM_RCSR_CHNL0_RBDCB_WPTR, 0);
+  wr(IWM_FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ, 0);
+  wr(IWM_FH_RSCSR_CHNL0_RDPTR, 0);
+  wr(IWM_FH_RSCSR_CHNL0_RBDCB_WPTR_REG, 0);
+
+  /* Physical address of the 256-entry free descriptor ring (256-byte aligned). */
+  wr(IWM_FH_RSCSR_CHNL0_RBDCB_BASE_REG, static_cast<uint32_t>(_rx_free.pa >> 8));
+  /* Physical address of the RX status buffer (16-byte aligned). */
+  wr(IWM_FH_RSCSR_CHNL0_STTS_WPTR_REG, static_cast<uint32_t>(_rx_stat.pa >> 4));
+
+  /* Enable RX: 4 KiB buffers, 256 RBDs, host interrupt destination. */
+  wr(IWM_FH_MEM_RCSR_CHNL0_CONFIG_REG,
+     IWM_FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL |
+     IWM_FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY |
+     IWM_FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL |
+     (IWM_RX_RB_TIMEOUT << IWM_FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS) |
+     IWM_FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K |
+     (IWM_RX_QUEUE_SIZE_LOG << IWM_FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS));
+
+  nic_unlock();
+
+  wr8(IWM_CSR_INT_COALESCING, IWM_HOST_INT_TIMEOUT_DEF);
+  _rx_cur = 0;
+  _last_rx_doorbell = 0;
+  /* First eight buffers are ready for the device to fill. */
+  wr(IWM_FH_RSCSR_CHNL0_WPTR, 8);
+  return true;
+}
+
 bool IwmDevice::nic_tx_init() {
   if (!nic_lock()) return false;
 
@@ -462,7 +525,11 @@ bool IwmDevice::nic_tx_init() {
 bool IwmDevice::nic_init() {
   if (!apm_init()) return false;
   nic_config();
-  if (!nic_rx_mq_init()) return false;
+  if (_is_8000) {
+    if (!nic_rx_legacy_init()) return false;
+  } else {
+    if (!nic_rx_mq_init()) return false;
+  }
   if (!nic_tx_init()) return false;
   setb(IWM_CSR_MAC_SHADOW_REG_CTRL, 0x800FFFFFu);
   return true;
@@ -781,6 +848,37 @@ bool IwmDevice::enable_ac_txq(uint8_t qid, uint8_t fifo) {
 }
 
 bool IwmDevice::enable_txq(uint8_t sta_id, uint8_t qid, uint8_t fifo, uint16_t ssn, uint8_t tid, uint8_t agg) {
+  if (_is_8000) {
+    /* OpenBSD iwm's legacy (non-DQA) enable_ac_txq path: configure the SCD
+     * registers directly and do not send SCD_QUEUE_CFG. The 8265 asserts on
+     * SCD_QUEUE_CFG in this polled mode. */
+    TxRing *ring = (qid == _auxqid) ? &_auxq : (qid == _monqid) ? &_monq : &_cmdq;
+    ring->cur = 0;
+    ring->tail = 0;
+    ring->queued = 0;
+    wr(IWM_HBUS_TARG_WRPTR, (uint32_t(qid) << 8) | 0);
+    if (!nic_lock()) return false;
+    write_prph(IWM_SCD_QUEUE_STATUS_BITS(qid),
+               (0u << IWM_SCD_QUEUE_STTS_REG_POS_ACTIVE) |
+               (1u << IWM_SCD_QUEUE_STTS_REG_POS_SCD_ACT_EN));
+    clear_bits_prph(IWM_SCD_AGGR_SEL, 1u << qid);
+    write_prph(IWM_SCD_QUEUE_RDPTR(qid), 0);
+    const uint32_t reg2 =
+        ((IWM_FRAME_LIMIT << IWM_SCD_QUEUE_CTX_REG2_WIN_SIZE_POS) & IWM_SCD_QUEUE_CTX_REG2_WIN_SIZE_MSK) |
+        ((IWM_FRAME_LIMIT << IWM_SCD_QUEUE_CTX_REG2_FRAME_LIMIT_POS) & IWM_SCD_QUEUE_CTX_REG2_FRAME_LIMIT_MSK);
+    const uint32_t ctx[2] = {0, reg2};
+    write_mem(_sched_base + IWM_SCD_CONTEXT_QUEUE_OFFSET(qid), ctx, 2);
+    write_prph(IWM_SCD_QUEUE_STATUS_BITS(qid),
+               (1u << IWM_SCD_QUEUE_STTS_REG_POS_ACTIVE) |
+               (uint32_t(fifo) << IWM_SCD_QUEUE_STTS_REG_POS_TXF) |
+               (1u << IWM_SCD_QUEUE_STTS_REG_POS_WSL) |
+               IWM_SCD_QUEUE_STTS_REG_MSK);
+    if (qid == _cmdqid) {
+      write_prph(IWM_SCD_EN_CTRL, read_prph(IWM_SCD_EN_CTRL) | (1u << qid));
+    }
+    nic_unlock();
+    return true;
+  }
   const uint16_t idx = ssn & 0xFFu;
   TxRing *ring = (qid == _auxqid) ? &_auxq : (qid == _monqid) ? &_monq : &_cmdq;
   ring->cur = idx;
@@ -818,7 +916,10 @@ bool IwmDevice::enable_txq(uint8_t sta_id, uint8_t qid, uint8_t fifo, uint16_t s
   cmd.aggregate = agg;
   cmd.tid = tid;
 
-  const int err = send_cmd(IWM_SCD_QUEUE_CFG, &cmd, sizeof(cmd), false);
+  /* 8000-series firmware does not post a completion response for
+   * SCD_QUEUE_CFG in this polled mode, but it must still receive the
+   * command before ADD_STA references the queue (otherwise LMAC asserts). */
+  const int err = send_cmd(IWM_SCD_QUEUE_CFG, &cmd, sizeof(cmd), false, nullptr, _is_8000);
   if (err) {
     _log("ERR: SCD_QUEUE_CFG qid=" + std::to_string(qid) + " sta=" + std::to_string(sta_id) + " err=" + std::to_string(err));
     return false;
@@ -964,11 +1065,11 @@ int IwmDevice::send_cmd(uint32_t cmd_id, const void *data, size_t len, bool want
 
   if (async) return 0;
 
-  const bool got = wait_for([&] { return _cmd_done; }, 2000);
+  const bool got = wait_for([&] { return _cmd_done; }, _is_8000 ? 10000 : 2000);
   _cmd_waiting = false;
   if (!got) {
     _log("ERR: command " + hex16(uint16_t(cmd_id)) + " timed out (idx=" + std::to_string(idx) + ")");
-    if (_fw_error) dump_fw_error();
+    dump_fw_error();
     return -3;
   }
   if (_cmd_failed) {
@@ -1029,23 +1130,28 @@ int IwmDevice::poll_once(const RxFn *on_rx) {
     }
   }
 
-  /* Drain MQ-RX ring directly from hardware-updated closed_rb_num */
+  /* Drain RX buffers from the hardware-updated closed_rb_num. */
   const auto *stat = reinterpret_cast<volatile iwm_rb_status *>(_rx_stat.va);
   if (!stat) return 0;
 
   MemoryBarrier();
-  const unsigned hw = static_cast<unsigned>(le16toh(stat->closed_rb_num) & 0x0FFFu) & (IWM_RX_MQ_RING_COUNT - 1);
+  const unsigned count = _is_8000 ? IWM_RX_RING_COUNT : IWM_RX_MQ_RING_COUNT;
+  const unsigned hw = static_cast<unsigned>(le16toh(stat->closed_rb_num) & 0x0FFFu) & (count - 1);
   int processed = 0;
   while (_rx_cur != hw) {
     handle_rx_slot(_rx_cur, on_rx);
-    _rx_cur = (_rx_cur + 1) & (IWM_RX_MQ_RING_COUNT - 1);
+    _rx_cur = (_rx_cur + 1) & (count - 1);
     processed++;
   }
   if (processed > 0) {
-    const unsigned w = ((_rx_cur == 0) ? (IWM_RX_MQ_RING_COUNT - 1) : (_rx_cur - 1)) & ~7u;
+    const unsigned w = ((_rx_cur == 0) ? (count - 1) : (_rx_cur - 1)) & ~7u;
     if (w != _last_rx_doorbell) {
       _last_rx_doorbell = w;
-      wr(IWM_RFH_Q0_FRBDCB_WIDX_TRG, w);
+      if (_is_8000) {
+        wr(IWM_FH_RSCSR_CHNL0_WPTR, w);
+      } else {
+        wr(IWM_RFH_Q0_FRBDCB_WIDX_TRG, w);
+      }
     }
   }
   return processed;
@@ -1101,12 +1207,22 @@ void IwmDevice::handle_rx_slot(unsigned slot, const RxFn *on_rx) {
       _alive_seen = true;
     } else if (code == IWM_CALIB_RES_NOTIF_PHY_DB) {
       if (pay_len >= 4) {
+        _calib_seen = true;
         store_phy_db(reinterpret_cast<const iwm_calib_res_notif_phy_db *>(pay), pay_len);
       }
     } else if (code == IWM_INIT_COMPLETE_NOTIF) {
       _init_complete = true;
+      _log("INIT_COMPLETE notification");
+    } else if (code == IWM_REPLY_RX_PHY_CMD) {
+      if (_is_8000 && pay_len >= sizeof(iwm_rx_phy_info)) {
+        std::memcpy(&_last_phy_info, pay, sizeof(_last_phy_info));
+      }
     } else if (code == IWM_REPLY_RX_MPDU_CMD) {
-      handle_rx_mpdu(pay, pay_len, on_rx);
+      if (_is_8000) {
+        handle_rx_mpdu_legacy(pay, pay_len, on_rx);
+      } else {
+        handle_rx_mpdu(pay, pay_len, on_rx);
+      }
     } else if (code == IWM_TX_CMD) {
       /* TX completion on data queue */
       if (qid == _monqid) {
@@ -1222,6 +1338,59 @@ void IwmDevice::handle_rx_mpdu(const uint8_t *payload, size_t payload_len, const
     rt.rate_n_flags = f.rate_n_flags;
     std::memcpy(rt.da, frame_ptr + 4, 6);
     std::memcpy(rt.sa, frame_ptr + 10, 6);
+    rt.valid = true;
+    _rx_trace_pos++;
+  }
+  (*on_rx)(f);
+}
+
+void IwmDevice::handle_rx_mpdu_legacy(const uint8_t *payload, size_t payload_len, const RxFn *on_rx) {
+  if (!on_rx || !(*on_rx) || payload_len < sizeof(iwm_rx_mpdu_res_start) + sizeof(uint32_t)) return;
+  const auto *res = reinterpret_cast<const iwm_rx_mpdu_res_start *>(payload);
+  const uint16_t byte_count = le16toh(res->byte_count);
+  if (byte_count < 10) return;
+  constexpr size_t kResLen = sizeof(iwm_rx_mpdu_res_start);
+  if (kResLen + byte_count + sizeof(uint32_t) > payload_len) return;
+
+  uint32_t status_raw = 0;
+  std::memcpy(&status_raw, payload + kResLen + byte_count, sizeof(status_raw));
+  const uint32_t status = le32toh(status_raw);
+  if (!(status & IWM_RX_MPDU_RES_STATUS_CRC_OK) ||
+      !(status & IWM_RX_MPDU_RES_STATUS_OVERRUN_OK)) {
+    return;
+  }
+
+  /* The non-MQ firmware does not hand the FCS to the host: byte_count is the
+   * 802.11 frame length (same interpretation as Linux iwlwifi/mvm/rx.c). */
+  const uint8_t *raw = payload + kResLen;
+  const size_t frame_len = byte_count;
+  if (frame_len < 10) return;
+
+  const auto &phy = _last_phy_info;
+  const uint32_t energy_word = le32toh(phy.non_cfg_phy[IWM_RX_INFO_ENERGY_ANT_ABC_IDX]);
+  auto energy = [](uint32_t v) { return v ? -int(v) : -256; };
+  const int ea = energy((energy_word & IWM_RX_INFO_ENERGY_ANT_A_MSK) >> IWM_RX_INFO_ENERGY_ANT_A_POS);
+  const int eb = energy((energy_word & IWM_RX_INFO_ENERGY_ANT_B_MSK) >> IWM_RX_INFO_ENERGY_ANT_B_POS);
+  const int ec = energy((energy_word & IWM_RX_INFO_ENERGY_ANT_C_MSK) >> IWM_RX_INFO_ENERGY_ANT_C_POS);
+  int rssi = std::max(ea, std::max(eb, ec));
+  if (rssi < -128) rssi = -128;
+
+  IwmRxFrame f;
+  f.data = raw;
+  f.len = frame_len;
+  f.channel = static_cast<uint8_t>(le16toh(phy.channel) & 0xFFu);
+  f.rssi_dbm = static_cast<int8_t>(std::clamp(rssi, -120, -10));
+  f.rate_n_flags = le32toh(phy.rate_n_flags);
+  f.tsf = le64toh(phy.timestamp);
+  if (frame_len >= 16) {
+    auto &rt = _rx_trace[_rx_trace_pos % _rx_trace.size()];
+    rt.len = static_cast<uint16_t>(frame_len);
+    rt.fc0 = raw[0];
+    rt.fc1 = raw[1];
+    rt.ch = f.channel;
+    rt.rate_n_flags = f.rate_n_flags;
+    std::memcpy(rt.da, raw + 4, 6);
+    std::memcpy(rt.sa, raw + 10, 6);
     rt.valid = true;
     _rx_trace_pos++;
   }
@@ -1376,6 +1545,8 @@ void IwmDevice::store_phy_db(const iwm_calib_res_notif_phy_db *notif, size_t pay
   e.chg_id = chg_id;
   e.data.assign(notif->data, notif->data + len);
   _phy_db.push_back(std::move(e));
+  _log("PHY_DB section type=" + std::to_string(type) + " len=" + std::to_string(len) +
+       " chg=" + std::to_string(chg_id));
 }
 
 bool IwmDevice::send_phy_db_data() {
@@ -1403,6 +1574,13 @@ bool IwmDevice::send_phy_db_data() {
 }
 
 bool IwmDevice::send_sf_config(uint32_t state) {
+  /* Linux iwlwifi does not send SF_CFG during the 8000-series INIT phase;
+   * it configures Smart FIFO later from the REGULAR image. Sending it here
+   * stalls the 8265 INIT command queue. */
+  if (_is_8000) {
+    _log("SF_CFG skipped on 8000-series (Linux iwlwifi INIT flow)");
+    return true;
+  }
   iwm_sf_cfg_cmd sf{};
   sf.state = htole32(state);
   sf.watermark[IWM_SF_LONG_DELAY_ON] = htole32(IWM_SF_W_MARK_SCAN);
@@ -1423,7 +1601,10 @@ bool IwmDevice::send_sf_config(uint32_t state) {
       sf.full_on_timeouts[i][1] = htole32(IWM_SF_IDLE_DEF);
     }
   }
-  return send_cmd(IWM_REPLY_SF_CFG_CMD, &sf, sizeof(sf), false) == 0;
+  /* The 8000-series SF_CFG is an async command (OpenBSD iwm uses IWM_CMD_ASYNC);
+   * its firmware does not post the command response necessary for send_cmd's
+   * completion wait. Keep 9000 synchronous to preserve its existing path. */
+  return send_cmd(IWM_REPLY_SF_CFG_CMD, &sf, sizeof(sf), false, nullptr, _is_8000) == 0;
 }
 
 bool IwmDevice::send_tx_ant_cfg() {
@@ -1442,6 +1623,10 @@ bool IwmDevice::send_phy_cfg(IwmUcodeType type) {
 }
 
 bool IwmDevice::send_bt_coex() {
+  if (_is_8000) {
+    _log("BT_CONFIG skipped on 8000-series (bring-up)");
+    return true;
+  }
   iwm_bt_coex_cmd cmd{};
   cmd.mode = htole32(_opt.bt_coex);
   cmd.enabled_modules = 0;
@@ -1460,9 +1645,17 @@ bool IwmDevice::send_soc_conf() {
 
 bool IwmDevice::send_dqa_enable() {
   if (!_fw.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT)) return true;
+  if (_is_8000) {
+    _log("DQA_ENABLE skipped on 8000-series (legacy queues)");
+    return true;
+  }
   iwm_dqa_enable_cmd cmd{};
   cmd.cmd_queue = htole32(_cmdqid);
-  return send_cmd(IWM_WIDE_ID(IWM_DATA_PATH_GROUP, IWM_DQA_ENABLE_CMD), &cmd, sizeof(cmd), false) == 0;
+  /* 8000-series firmware does not post a completion response for DQA_ENABLE
+   * in this polled mode, but it must receive the command before DQA queues
+   * (1/2) are used. */
+  return send_cmd(IWM_WIDE_ID(IWM_DATA_PATH_GROUP, IWM_DQA_ENABLE_CMD), &cmd, sizeof(cmd),
+                  false, nullptr, _is_8000) == 0;
 }
 
 bool IwmDevice::add_aux_sta() {
@@ -1471,10 +1664,22 @@ bool IwmDevice::add_aux_sta() {
   iwm_add_sta_cmd cmd{};
   cmd.sta_id = IWM_AUX_STA_ID;
   if (_fw.has_api(IWM_UCODE_TLV_API_STA_TYPE)) cmd.station_type = IWM_STA_AUX_ACTIVITY;
-  cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(IWM_MAC_INDEX_AUX, 0));
+  /* Non-CDB 8000 hardware has no aux MAC context; Linux registers the aux
+   * station against mac index 0. The 8265 asserts on MAC_INDEX_AUX (4). */
+  const uint8_t aux_mac = _is_8000 ? 0 : IWM_MAC_INDEX_AUX;
+  cmd.mac_id_n_color = htole32(IWM_FW_CMD_ID_AND_COLOR(aux_mac, 0));
   cmd.tfd_queue_msk = htole32(1u << _auxqid);
   cmd.tid_disable_tx = htole16(0xFFFFu);
 
+  if (_is_8000) {
+    const int err = send_cmd(IWM_ADD_STA, &cmd, sizeof(cmd), false, nullptr, true);
+    if (err) {
+      _log("ERR: add_aux_sta async send failed err=" + std::to_string(err));
+      return false;
+    }
+    _log("ADD_STA(aux) sent asynchronously on 8000-series");
+    return true;
+  }
   uint32_t st = 0;
   const int err = send_cmd_status(IWM_ADD_STA, &cmd, sizeof(cmd), &st);
   if (err || (st & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
@@ -1612,6 +1817,15 @@ bool IwmDevice::add_monitor_sta() {
   cmd.station_flags_msk = htole32(IWM_STA_FLG_FAT_EN_MSK | IWM_STA_FLG_MIMO_EN_MSK);
   cmd.tid_disable_tx = htole16(0xFFFFu);
 
+  if (_is_8000) {
+    const int err = send_cmd(IWM_ADD_STA, &cmd, sizeof(cmd), false, nullptr, true);
+    if (err) {
+      _log("ERR: ADD_STA(monitor) async send failed err=" + std::to_string(err));
+      return false;
+    }
+    _log("ADD_STA(monitor) sent asynchronously on 8000-series");
+    return true;
+  }
   uint32_t st = 0;
   const int err = send_cmd_status(IWM_ADD_STA, &cmd, sizeof(cmd), &st);
   if (err || (st & IWM_ADD_STA_STATUS_MASK) != IWM_ADD_STA_SUCCESS) {
@@ -1623,6 +1837,10 @@ bool IwmDevice::add_monitor_sta() {
 
 bool IwmDevice::send_mcc_update(const char alpha2[2]) {
   if (!_fw.has_capa(IWM_UCODE_TLV_CAPA_LAR_SUPPORT)) return true;
+  if (_is_8000) {
+    _log("MCC_UPDATE skipped on 8000-series (bring-up)");
+    return true;
+  }
   iwm_mcc_update_cmd cmd{};
   cmd.mcc = htole16(static_cast<uint16_t>((uint16_t(uint8_t(alpha2[0])) << 8) | uint8_t(alpha2[1])));
   cmd.source_id = (_fw.has_api(IWM_UCODE_TLV_API_WIFI_MCC_UPDATE) ||
@@ -1724,17 +1942,33 @@ bool IwmDevice::start(std::string &error) {
        ", paging=" + std::to_string(_fw.paging_mem_size) + " B" +
        ", DQA=" + (_fw.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ? "1" : "0") +
        ", UHB=" + (_fw.has_capa(IWM_UCODE_TLV_CAPA_ULTRA_HB_CHANNELS) ? "1" : "0") + ")");
+  if (_is_8000 && _fw.api_ver > 36) {
+    error = "8265 expects the 8000-series API 36 firmware, got API " + std::to_string(_fw.api_ver);
+    return false;
+  }
+  if (!_is_8000 && _fw.api_ver < 40) {
+    error = "9560 expects the 9000-series firmware, got API " + std::to_string(_fw.api_ver);
+    return false;
+  }
 
-  _cmdqid = _fw.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ? IWM_DQA_CMD_QUEUE : IWM_CMD_QUEUE_LEGACY;
-  _auxqid = _fw.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ? IWM_DQA_AUX_QUEUE : IWM_AUX_QUEUE_LEGACY;
-  _monqid = _fw.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ? IWM_DQA_INJECT_MONITOR_QUEUE : IWM_AUX_QUEUE_LEGACY;
+  if (_is_8000) {
+    /* 8265: command queue 0 works without DQA_ENABLE. Linux also uses the
+     * DQA aux/monitor queue numbers (1/2) on non-TX-API 8000 hardware. */
+    _cmdqid = IWM_DQA_CMD_QUEUE;
+    _auxqid = IWM_DQA_AUX_QUEUE;
+    _monqid = IWM_DQA_INJECT_MONITOR_QUEUE;
+  } else {
+    _cmdqid = _fw.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ? IWM_DQA_CMD_QUEUE : IWM_CMD_QUEUE_LEGACY;
+    _auxqid = _fw.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ? IWM_DQA_AUX_QUEUE : IWM_AUX_QUEUE_LEGACY;
+    _monqid = _fw.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT) ? IWM_DQA_INJECT_MONITOR_QUEUE : IWM_AUX_QUEUE_LEGACY;
+  }
 
   /* STAGE 1: Open RegProxy & Identify Hardware (retry briefly after UMDF driver bind) */
   _log("=== STAGE 1: Open RegProxy & Probe Registers ===");
   bool opened = false;
   for (int attempt = 0; attempt < 8; attempt++) {
     std::string open_err;
-    if (_proxy.open(open_err, kIntelVendor, kDev9560)) {
+    if (_proxy.open(open_err, kIntelVendor, _opt.device_id)) {
       _hw_rev_raw = rd(IWM_CSR_HW_REV);
       if (_hw_rev_raw != 0xFFFFFFFFu && _hw_rev_raw != 0u) {
         opened = true;
@@ -1753,7 +1987,7 @@ bool IwmDevice::start(std::string &error) {
        " subsys " + hex16(_proxy.subsystem_vendor()) + ":" + hex16(_proxy.subsystem()) +
        " BAR0=" + std::to_string(_proxy.bar_len()) +
        " HW_REV=" + hex32(_hw_rev_raw) + " (norm " + hex32(_hw_rev) + ")" +
-       " RF_ID=" + hex32(_hw_rf_id));
+       " RF_ID=" + hex32(_hw_rf_id) + (_is_8000 ? " family=8000 (legacy FH-RX)" : " family=9000 (MQ-RX)"));
 
   if (!start_hw(error)) return false;
 
@@ -1784,19 +2018,41 @@ bool IwmDevice::start(std::string &error) {
   /* STAGE 3A: Boot INIT Firmware (NVM + PHY_DB calibration) */
   _log("=== STAGE 3A: Boot INIT uCode (NVM + PHY Calibration) ===");
   _init_complete = false;
+  _calib_seen = false;
   _phy_db.clear();
   if (!load_ucode_wait_alive(IwmUcodeType::Init, error)) return false;
 
   read_nvm();
 
+  if (_is_8000) {
+    /* OpenBSD iwm reads NVM in a dedicated INIT boot, then restarts the
+     * device and loads INIT again for calibration. The 8265 firmware stops
+     * processing host commands if calibration commands follow NVM reads in
+     * the same INIT session. */
+    _log("8000: restarting INIT after NVM read (OpenBSD iwm sequence)");
+    stop_device();
+    if (!start_hw(error)) return false;
+    _init_complete = false;
+    _calib_seen = false;
+    _phy_db.clear();
+    if (!load_ucode_wait_alive(IwmUcodeType::Init, error)) return false;
+  }
+
   if (!send_sf_config(IWM_SF_INIT_OFF)) { error = "INIT SF_CFG failed"; return false; }
   if (!send_tx_ant_cfg()) { error = "INIT TX_ANT_CFG failed"; return false; }
   if (!send_phy_cfg(IwmUcodeType::Init)) { error = "INIT PHY_CFG failed"; return false; }
 
-  if (!wait_for([&] { return _init_complete; }, 4000)) {
-    error = "timeout waiting for INIT_COMPLETE_NOTIF (got " + std::to_string(_phy_db.size()) + " PHY_DB sections)";
-    dump_fw_error();
-    return false;
+  const bool init_done = wait_for([&] { return _init_complete && (!_is_8000 || _calib_seen); },
+                                  _is_8000 ? 30000 : 4000);
+  if (!init_done) {
+    if (_is_8000 && _calib_seen) {
+      _log("WARN: no INIT_COMPLETE_NOTIF on 8000; calibration data received, continuing");
+    } else {
+      error = "timeout waiting for INIT_COMPLETE_NOTIF/CALIB (got " +
+              std::to_string(_phy_db.size()) + " PHY_DB sections)";
+      dump_fw_error();
+      return false;
+    }
   }
   _log("STAGE 3A OK: INIT_COMPLETE received! Collected " + std::to_string(_phy_db.size()) + " PHY_DB sections");
 
@@ -1825,7 +2081,7 @@ bool IwmDevice::start(std::string &error) {
 
   /* FW thermal thresholds (CT_KILL_BY_FW) + Device power save OFF */
   {
-    if (_fw.has_capa(IWM_UCODE_TLV_CAPA_CT_KILL_BY_FW)) {
+    if (!_is_8000 && _fw.has_capa(IWM_UCODE_TLV_CAPA_CT_KILL_BY_FW)) {
       uint8_t ths[20]{};
       send_cmd(IWM_WIDE_ID(0x4u, 0x04u), ths, sizeof(ths), false);
     }
@@ -2098,11 +2354,12 @@ bool IwmDevice::recover(std::string &error) {
     return false;
   }
   _init_complete = false;
+  _calib_seen = false;
   if (!load_ucode_wait_alive(IwmUcodeType::Init, error)) return false;
   if (!send_sf_config(IWM_SF_INIT_OFF)) { error = "recover INIT SF_CFG failed"; return false; }
   if (!send_tx_ant_cfg()) { error = "recover INIT TX_ANT_CFG failed"; return false; }
   if (!send_phy_cfg(IwmUcodeType::Init)) { error = "recover INIT PHY_CFG failed"; return false; }
-  if (!wait_for([&] { return _init_complete; }, 4000)) {
+  if (!wait_for([&] { return _init_complete && (!_is_8000 || _calib_seen); }, 4000)) {
     error = "recover INIT_COMPLETE timeout";
     dump_fw_error();
     return false;

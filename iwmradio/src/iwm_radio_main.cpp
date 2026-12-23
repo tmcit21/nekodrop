@@ -15,6 +15,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
 #include <span>
 #include <string>
@@ -85,22 +86,32 @@ std::filesystem::path exe_dir() {
   return std::filesystem::path(p).parent_path();
 }
 
-std::string resolve_firmware_path(const std::string &explicit_dir) {
-  static constexpr const char *kNames[] = {
+std::string resolve_firmware_path(const std::string &explicit_dir, uint16_t device_id) {
+  const bool is8000 = (device_id == 0x24FD);
+  static constexpr const char *kNames8000[] = {
+      "iwlwifi-8265-36.ucode",
+      "iwm-8265-36",
+  };
+  static constexpr const char *kNames9000[] = {
       "iwlwifi-9000-pu-b0-jf-b0-46.ucode",
       "iwm-9000-46",
   };
+  const char *const *names = is8000 ? kNames8000 : kNames9000;
+  const size_t name_count = is8000 ? std::size(kNames8000) : std::size(kNames9000);
+  const char *const dirname = is8000 ? "linux-firmware-iwm8265" : "linux-firmware-iwm9000";
   std::vector<std::filesystem::path> cands;
   if (!explicit_dir.empty()) {
     const std::filesystem::path p(explicit_dir);
-    for (const char *name : kNames) cands.push_back(p / name);
+    for (size_t i = 0; i < name_count; i++) cands.push_back(p / names[i]);
     cands.push_back(p);
   }
   const auto ed = exe_dir();
-  for (const char *name : kNames) cands.push_back(ed / "firmware" / name);
-  for (const char *name : kNames) cands.push_back(ed / name);
-  cands.push_back(ed / ".." / ".." / "third_party" / "linux-firmware-iwm9000" / kNames[0]);
-  cands.push_back(ed / ".." / ".." / "third_party" / "ForbiddenItlwm" / "itlwm" / "firmware" / kNames[1]);
+  for (size_t i = 0; i < name_count; i++) cands.push_back(ed / "firmware" / names[i]);
+  for (size_t i = 0; i < name_count; i++) cands.push_back(ed / names[i]);
+  cands.push_back(ed / ".." / ".." / "third_party" / dirname / names[0]);
+  if (!is8000) {
+    cands.push_back(ed / ".." / ".." / "third_party" / "ForbiddenItlwm" / "itlwm" / "firmware" / names[1]);
+  }
   std::error_code ec;
   for (const auto &c : cands) {
     if (std::filesystem::is_regular_file(c, ec)) return c.string();
@@ -270,7 +281,7 @@ std::string mac_fmt(const uint8_t m[6]) {
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::fputs("usage: nekodrop-radio-iwm <channel> [--width 20|40|80] [--country XX] [--fw-dir DIR] [--bt-coex 1|2|3] [--tx-rate ht2ss|ht2ss-lgi|ht1ss|ht40|vht80] [--txop US]\n", stderr);
+    std::fputs("usage: nekodrop-radio-iwm <channel> [--device 8086:A370|8086:24FD] [--width 20|40|80] [--country XX] [--fw-dir DIR] [--bt-coex 1|2|3] [--tx-rate ht2ss|ht2ss-lgi|ht1ss|ht40|vht80] [--txop US]\n", stderr);
     return 2;
   }
 
@@ -282,6 +293,7 @@ int main(int argc, char **argv) {
 
   int width = (init_ch <= 14) ? 20 : 80;
   int width_5g = 80;
+  uint16_t device_id = 0xA370;
   std::string country;
   std::string fw_dir;
   uint32_t bt_coex = IWM_BT_COEX_NW; /* Balanced network coex (enabled_modules=0, matches iwx; avoids starving BT/AirPods) */
@@ -297,6 +309,11 @@ int main(int argc, char **argv) {
     } else if (a == "--country" && i + 1 < argc) {
       country = argv[++i];
       for (char &c : country) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    } else if (a == "--device" && i + 1 < argc) {
+      std::string v(argv[++i]);
+      const auto colon = v.find(':');
+      if (colon != std::string::npos) v = v.substr(colon + 1);
+      device_id = static_cast<uint16_t>(std::strtoul(v.c_str(), nullptr, 16));
     } else if (a == "--fw-dir" && i + 1 < argc) {
       fw_dir = argv[++i];
     } else if (a == "--bt-coex" && i + 1 < argc) {
@@ -327,7 +344,8 @@ int main(int argc, char **argv) {
   if (service_stdin_available()) stdin_thread = std::thread(read_service_stdin);
 
   IwmOptions opt;
-  opt.fw_path = resolve_firmware_path(fw_dir);
+  opt.fw_path = resolve_firmware_path(fw_dir, device_id);
+  opt.device_id = device_id;
   opt.bt_coex = bt_coex;
   opt.edca_txop_us = edca_txop_us;
   opt.verbose = false;

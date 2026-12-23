@@ -62,12 +62,27 @@ function Get-IwmFirmware {
   "linux-firmware (Intel 9560 / 9000-series) @ $($lfw.Substring(0, 7))"
 }
 
+$iwm8265Firmware = @(
+  @('intel/iwlwifi/iwlwifi-8265-36.ucode', '1336AFCD028ED094D1FE33893C84C273BB5711BE52970040344A75A12F276D56'),
+  @('LICENSES/LICENCE.iwlwifi_firmware', '16D5040C7CF851FC693B7542E20870935B99802533EA1BFD231C377A2305E5C5')
+)
+function Get-Iwm8265Firmware {
+  $iwmFw = Join-Path $tp 'linux-firmware-iwm8265'
+  New-Item -ItemType Directory -Force $iwmFw | Out-Null
+  foreach ($f in $iwm8265Firmware) {
+    Get-File "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/$lfw/$($f[0])" `
+             (Join-Path $iwmFw (Split-Path $f[0] -Leaf)) $f[1]
+  }
+  "linux-firmware (Intel 8265 / 8000-series) @ $($lfw.Substring(0, 7))"
+}
+
 if ($Rtw89Only) {
   Get-Rtw89Firmware
   return
 }
 if ($IwmOnly) {
   Get-IwmFirmware
+  Get-Iwm8265Firmware
   return
 }
 
@@ -169,6 +184,8 @@ Get-Rtw89Firmware
 
 # Intel Wireless-AC 9560 (9000-series, 8086:A370) API 46 firmware and licence.
 Get-IwmFirmware
+# Intel Wireless-AC 8265 (8000-series, 8086:24FD) API 36 firmware and licence.
+Get-Iwm8265Firmware
 
 # Intel BE200 (GL/FM) API 100 and BE201 (Bz/FM) API 107 firmware (embeds PNVM in TLV 74).
 $be200Fw = Join-Path $tp 'linux-firmware-iwlwifi-be200'

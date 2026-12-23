@@ -207,6 +207,32 @@ constexpr uint32_t IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_NUM       = 20;
 constexpr uint32_t IWM_FH_TCSR_CHNL_TX_BUF_STS_REG_POS_TB_IDX       = 12;
 constexpr uint32_t IWM_FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN         = 0x00000002u;
 
+/* ---- Legacy (8000-series) FH RX: 256 x 32-bit free descriptors ---- */
+constexpr uint32_t IWM_FH_MEM_RSCSR_CHNL0                   = IWM_FH_MEM_LOWER_BOUND + 0xBC0;
+constexpr uint32_t IWM_FH_RSCSR_CHNL0_STTS_WPTR_REG         = IWM_FH_MEM_RSCSR_CHNL0;
+constexpr uint32_t IWM_FH_RSCSR_CHNL0_RBDCB_BASE_REG        = IWM_FH_MEM_RSCSR_CHNL0 + 0x004;
+constexpr uint32_t IWM_FH_RSCSR_CHNL0_RBDCB_WPTR_REG        = IWM_FH_MEM_RSCSR_CHNL0 + 0x008;
+constexpr uint32_t IWM_FH_RSCSR_CHNL0_WPTR                  = IWM_FH_RSCSR_CHNL0_RBDCB_WPTR_REG;
+constexpr uint32_t IWM_FH_RSCSR_CHNL0_RDPTR                 = IWM_FH_MEM_RSCSR_CHNL0 + 0x00C;
+
+constexpr uint32_t IWM_FH_MEM_RCSR_LOWER_BOUND              = IWM_FH_MEM_LOWER_BOUND + 0xC00;
+constexpr uint32_t IWM_FH_MEM_RCSR_CHNL0_CONFIG_REG         = IWM_FH_MEM_RCSR_LOWER_BOUND;
+constexpr uint32_t IWM_FH_MEM_RCSR_CHNL0_RBDCB_WPTR         = IWM_FH_MEM_RCSR_LOWER_BOUND + 0x008;
+constexpr uint32_t IWM_FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ      = IWM_FH_MEM_RCSR_LOWER_BOUND + 0x010;
+
+constexpr uint32_t IWM_FH_RCSR_RX_CONFIG_RBDCB_SIZE_POS      = 20;
+constexpr uint32_t IWM_FH_RCSR_RX_CONFIG_REG_IRQ_RBTH_POS    = 4;
+constexpr uint32_t IWM_RX_RB_TIMEOUT                        = 0x11;
+constexpr uint32_t IWM_RX_QUEUE_SIZE_LOG                    = 8;
+constexpr uint32_t IWM_FH_RCSR_RX_CONFIG_CHNL_EN_ENABLE_VAL  = 0x80000000u;
+constexpr uint32_t IWM_FH_RCSR_RX_CONFIG_REG_VAL_RB_SIZE_4K  = 0x00000000u;
+constexpr uint32_t IWM_FH_RCSR_CHNL0_RX_IGNORE_RXF_EMPTY     = 0x00000004u;
+constexpr uint32_t IWM_FH_RCSR_CHNL0_RX_CONFIG_IRQ_DEST_INT_HOST_VAL = 0x00001000u;
+
+constexpr uint32_t IWM_FH_MEM_RSSR_LOWER_BOUND              = IWM_FH_MEM_LOWER_BOUND + 0xC40;
+constexpr uint32_t IWM_FH_MEM_RSSR_RX_STATUS_REG            = IWM_FH_MEM_RSSR_LOWER_BOUND + 0x004;
+constexpr uint32_t IWM_FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE    = 0x01000000u;
+
 /* ---- TX Scheduler (SCD, PRPH) ---- */
 constexpr uint32_t IWM_SCD_BASE                         = 0xA02C00;
 constexpr uint32_t IWM_SCD_SRAM_BASE_ADDR               = IWM_SCD_BASE + 0x000;
@@ -243,6 +269,7 @@ constexpr unsigned IWM_TFD_QUEUE_SIZE_MAX        = 256;
 constexpr unsigned IWM_TFD_QUEUE_SIZE_BC_DUP     = 64;
 constexpr unsigned IWM_TFD_QUEUE_BC_SIZE         = IWM_TFD_QUEUE_SIZE_MAX + IWM_TFD_QUEUE_SIZE_BC_DUP;
 constexpr unsigned IWM_RX_MQ_RING_COUNT          = 512;
+constexpr unsigned IWM_RX_RING_COUNT             = 256;
 constexpr unsigned IWM_RBUF_SIZE                 = 4096;
 constexpr unsigned IWM_MAX_QUEUES                = 31;
 constexpr unsigned IWM_DEF_CMD_PAYLOAD_SIZE      = 320;
@@ -340,6 +367,7 @@ constexpr uint8_t IWM_NVM_ACCESS_CMD                 = 0x88;
 constexpr uint8_t IWM_TX_ANT_CONFIGURATION_CMD       = 0x98;
 constexpr uint8_t IWM_BT_CONFIG                      = 0x9B;
 constexpr uint8_t IWM_MAC_PM_POWER_TABLE             = 0xA9;
+constexpr uint8_t IWM_REPLY_RX_PHY_CMD               = 0xC0;
 constexpr uint8_t IWM_REPLY_RX_MPDU_CMD              = 0xC1;
 constexpr uint8_t IWM_MCC_UPDATE_CMD                 = 0xC8;
 constexpr uint8_t IWM_MCAST_FILTER_CMD               = 0xD0;
@@ -984,6 +1012,43 @@ struct iwm_tx_cmd {
   uint16_t driver_txop;
 };
 static_assert(sizeof(iwm_tx_cmd) == 56);
+
+/* ---- Legacy (8000-series) RX notifications ----
+ * The non-MQ RX path delivers IWM_REPLY_RX_PHY_CMD (per-frame PHY metadata)
+ * followed by IWM_REPLY_RX_MPDU_CMD (rx_res_start + MPDU + rx status). */
+constexpr uint32_t IWM_RX_INFO_PHY_CNT          = 8;
+constexpr uint32_t IWM_RX_INFO_ENERGY_ANT_ABC_IDX = 1;
+constexpr uint32_t IWM_RX_INFO_ENERGY_ANT_A_MSK = 0x000000FFu;
+constexpr uint32_t IWM_RX_INFO_ENERGY_ANT_B_MSK = 0x0000FF00u;
+constexpr uint32_t IWM_RX_INFO_ENERGY_ANT_C_MSK = 0x00FF0000u;
+constexpr uint32_t IWM_RX_INFO_ENERGY_ANT_A_POS = 0;
+constexpr uint32_t IWM_RX_INFO_ENERGY_ANT_B_POS = 8;
+constexpr uint32_t IWM_RX_INFO_ENERGY_ANT_C_POS = 16;
+constexpr uint16_t IWM_PHY_INFO_FLAG_SHPREAMBLE = 1u << 2;
+
+struct iwm_rx_phy_info {
+  uint8_t non_cfg_phy_cnt;
+  uint8_t cfg_phy_cnt;
+  uint8_t stat_id;
+  uint8_t reserved1;
+  uint32_t system_timestamp;
+  uint64_t timestamp;
+  uint32_t beacon_time_stamp;
+  uint16_t phy_flags;
+  uint16_t channel;
+  uint32_t non_cfg_phy[IWM_RX_INFO_PHY_CNT];
+  uint32_t rate_n_flags;
+  uint32_t byte_count;
+  uint16_t mac_active_msk;
+  uint16_t frame_time;
+};
+static_assert(sizeof(iwm_rx_phy_info) == 68);
+
+struct iwm_rx_mpdu_res_start {
+  uint16_t byte_count;
+  uint16_t reserved;
+};
+static_assert(sizeof(iwm_rx_mpdu_res_start) == 4);
 
 /* Error event tables (LMAC & UMAC) */
 struct iwm_error_event_table {

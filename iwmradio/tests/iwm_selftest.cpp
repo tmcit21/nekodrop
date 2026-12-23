@@ -5,6 +5,7 @@
 #include "iwmreg.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -15,7 +16,7 @@
 
 namespace {
 
-int run_selftest(const std::filesystem::path &fw_dir) {
+int run_selftest(const std::filesystem::path &fw_dir, const std::filesystem::path &fw8265_dir) {
   int failures = 0;
   const auto check = [&failures](bool condition, const char *message) {
     if (!condition) {
@@ -29,6 +30,11 @@ int run_selftest(const std::filesystem::path &fw_dir) {
   // 1. Hardware descriptor and MVM wire-struct ABI checks.
   check(sizeof(iwm_rx_mpdu_desc) == 48 && sizeof(iwm_rx_mpdu_desc_v1) == 28,
         "MQ-RX MPDU descriptor matches 9000-series 48-byte wire ABI");
+  check(sizeof(iwm_rx_phy_info) == 68 &&
+            sizeof(iwm_rx_mpdu_res_start) == 4 &&
+            offsetof(iwm_rx_phy_info, channel) == 22 &&
+            offsetof(iwm_rx_phy_info, rate_n_flags) == 56,
+        "legacy 8000-series RX PHY info and MPDU start match wire ABI");
   check(sizeof(iwm_tx_cmd) == 56, "TX command header matches 56-byte API 46 ABI");
   check(sizeof(iwm_mcast_filter_cmd) == 12, "MCAST_FILTER_CMD matches 12-byte ABI");
   check(IWM_UCODE_TLV_CAPA_CT_KILL_BY_FW == 74u,
@@ -99,6 +105,32 @@ int run_selftest(const std::filesystem::path &fw_dir) {
           "firmware advertises CT_KILL_BY_FW (bit 74)");
   }
 
+  // 2b. Real pinned linux-firmware 8000-series (AC 8265) TLV + paging parse.
+  {
+    const auto fw8265_path = fw8265_dir / "iwlwifi-8265-36.ucode";
+    IwmFwImage fw8265;
+    std::string err8265;
+    const bool loaded8265 = iwm_load_firmware_file(fw8265_path.string(), fw8265, err8265);
+    check(loaded8265, "load pinned iwlwifi-8265-36.ucode");
+    if (!loaded8265) {
+      std::cout << "     detail: " << err8265 << '\n';
+    } else {
+      check(fw8265.api_ver == 36u, "8265 firmware API version is 36");
+      check(fw8265.version_str.find("core33") != std::string::npos,
+            "8265 firmware version string identifies core33 build");
+      check(fw8265.init.size() >= 8 && fw8265.regular.size() >= 8,
+            "8265 INIT and REGULAR firmware section tables are populated");
+      check(fw8265.phy_config != 0u, "8265 TLV PHY SKU configuration is non-zero");
+      check(fw8265.paging_mem_size > 0u, "8265 firmware advertises a paging size");
+      check(!fw8265.has_capa(IWM_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT),
+            "8265 firmware does not advertise MQ-RX (legacy FH-RX path)");
+      check(fw8265.has_capa(IWM_UCODE_TLV_CAPA_DQA_SUPPORT),
+            "8265 firmware advertises DQA_SUPPORT capability");
+      check(fw8265.has_capa(IWM_UCODE_TLV_CAPA_CT_KILL_BY_FW),
+            "8265 firmware advertises CT_KILL_BY_FW (bit 74)");
+    }
+  }
+
   // 3. Reject missing, bad-magic, and truncated firmware files.
   IwmFwImage bad_fw;
   err.clear();
@@ -148,16 +180,19 @@ int run_selftest(const std::filesystem::path &fw_dir) {
 
 int main(int argc, char **argv) {
   std::filesystem::path fw_dir = "third_party/linux-firmware-iwm9000";
+  std::filesystem::path fw8265_dir = "third_party/linux-firmware-iwm8265";
   for (int i = 1; i < argc; ++i) {
     const std::string arg = argv[i];
     if (arg == "--fw-dir" && i + 1 < argc) {
       fw_dir = argv[++i];
+    } else if (arg == "--fw-8265" && i + 1 < argc) {
+      fw8265_dir = argv[++i];
     } else {
-      std::cerr << "usage: iwm_selftest [--fw-dir <dir>]\n";
+      std::cerr << "usage: iwm_selftest [--fw-dir <dir>] [--fw-8265 <dir>]\n";
       return 2;
     }
   }
-  const int failures = run_selftest(fw_dir);
+  const int failures = run_selftest(fw_dir, fw8265_dir);
   if (failures != 0) {
     std::cerr << "iwm_selftest: " << failures << " failure(s)\n";
     return 1;
