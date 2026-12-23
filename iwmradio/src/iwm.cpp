@@ -23,6 +23,14 @@ constexpr size_t kDmaMinPages = 4096;
 constexpr int kDmaGrowRounds = 6;
 constexpr uint32_t kTxTb0Size = 20;
 
+/* 8000-series default channel list (iwm_nvm_channels_8000). The NVM
+ * regulatory flags choose the valid subset. */
+constexpr uint8_t kScanChannels8000[] = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76, 80, 84, 88, 92, 96,
+    100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140, 144,
+    149, 153, 157, 161, 165, 169, 173, 177, 181};
+
 std::string hex32(uint32_t v) {
   char buf[16];
   std::snprintf(buf, sizeof(buf), "0x%08X", v);
@@ -495,9 +503,10 @@ bool IwmDevice::nic_rx_legacy_init() {
 
   wr8(IWM_CSR_INT_COALESCING, IWM_HOST_INT_TIMEOUT_DEF);
   _rx_cur = 0;
-  _last_rx_doorbell = 0;
   /* First eight buffers are ready for the device to fill. */
   wr(IWM_FH_RSCSR_CHNL0_WPTR, 8);
+  /* The shadow must match the initial hardware doorbell (8), not 0. */
+  _last_rx_doorbell = 8;
   return true;
 }
 
@@ -1185,13 +1194,17 @@ int IwmDevice::poll_once(const RxFn *on_rx) {
   }
   if (processed > 0) {
     const unsigned w = ((_rx_cur == 0) ? (count - 1) : (_rx_cur - 1)) & ~7u;
-    if (w != _last_rx_doorbell) {
+    if (_is_8000) {
+      /* The legacy FH-RX ring is re-armed by writing the doorbell even when
+       * the aligned value is 0 (the first wrap). The hardware starts at
+       * WPTR=8, and skipping the initial w=0 write leaves read==write==8,
+       * which the legacy ring treats as full and wedges later RX/command
+       * completions. Reference iwm_notif_intr writes unconditionally. */
       _last_rx_doorbell = w;
-      if (_is_8000) {
-        wr(IWM_FH_RSCSR_CHNL0_WPTR, w);
-      } else {
-        wr(IWM_RFH_Q0_FRBDCB_WIDX_TRG, w);
-      }
+      wr(IWM_FH_RSCSR_CHNL0_WPTR, w);
+    } else if (w != _last_rx_doorbell) {
+      _last_rx_doorbell = w;
+      wr(IWM_RFH_Q0_FRBDCB_WIDX_TRG, w);
     }
   }
   return processed;
@@ -1470,6 +1483,7 @@ bool IwmDevice::nvm_read_section(uint16_t section, std::vector<uint8_t> &out) {
 
 bool IwmDevice::read_nvm() {
   std::vector<uint8_t> sw, hw8k, mac_ov, phy_sku, reg;
+  _scan_channels.clear();
   const bool has_sw = nvm_read_section(IWM_NVM_SECTION_TYPE_SW, sw);
   const bool has_hw = nvm_read_section(IWM_NVM_SECTION_TYPE_HW_8000, hw8k);
   const bool has_ov = nvm_read_section(IWM_NVM_SECTION_TYPE_MAC_OVERRIDE, mac_ov);
@@ -1546,9 +1560,21 @@ bool IwmDevice::read_nvm() {
     }
   }
 
+  /* 8000 regulatory section starts with one 16-bit flag word per channel in
+   * the 8000 channel list. Keep the VALID ones for SCAN_CFG. */
+  if (_is_8000 && has_reg) {
+    const size_t n = std::min<size_t>(sizeof(kScanChannels8000), reg.size() / 2);
+    for (size_t i = 0; i < n; i++) {
+      uint16_t flags = 0;
+      std::memcpy(&flags, reg.data() + i * 2, sizeof(flags));
+      if (le16toh(flags) & IWM_NVM_CHANNEL_VALID) _scan_channels.push_back(kScanChannels8000[i]);
+    }
+  }
+
   _log("NVM parsed: hw_mac=" + mac_str(_hw_mac.data()) +
        " tx_ant=" + hex16(valid_tx_ant()) + " rx_ant=" + hex16(valid_rx_ant()) +
-       " lar=" + (_nvm_lar_enabled ? "on" : "off"));
+       " lar=" + (_nvm_lar_enabled ? "on" : "off") +
+       (_is_8000 ? (" scan_ch=" + std::to_string(_scan_channels.size())) : std::string()));
   return true;
 }
 
@@ -1879,6 +1905,63 @@ bool IwmDevice::send_mcc_update(const char alpha2[2]) {
   return err == 0;
 }
 
+bool IwmDevice::send_umac_scan_cfg() {
+  /* Keep the existing 9000-series flow unchanged; the 8000 reference sends
+   * SCAN_CFG during init. */
+  if (!_is_8000) return true;
+  if (!_fw.has_capa(IWM_UCODE_TLV_CAPA_UMAC_SCAN)) return true;
+  std::vector<uint8_t> channels = _scan_channels;
+  if (channels.empty()) {
+    channels.assign(kScanChannels8000, kScanChannels8000 + sizeof(kScanChannels8000));
+  }
+  if (channels.size() > 63) channels.resize(63);
+
+  const uint32_t rates = IWM_SCAN_CONFIG_RATE_1M | IWM_SCAN_CONFIG_RATE_2M |
+                         IWM_SCAN_CONFIG_RATE_5M | IWM_SCAN_CONFIG_RATE_11M |
+                         IWM_SCAN_CONFIG_RATE_6M | IWM_SCAN_CONFIG_RATE_9M |
+                         IWM_SCAN_CONFIG_RATE_12M | IWM_SCAN_CONFIG_RATE_18M |
+                         IWM_SCAN_CONFIG_RATE_24M | IWM_SCAN_CONFIG_RATE_36M |
+                         IWM_SCAN_CONFIG_RATE_48M | IWM_SCAN_CONFIG_RATE_54M;
+  constexpr size_t kScanCfgMaxChannels = 52;
+  const size_t nchan = std::min<size_t>(channels.size(), kScanCfgMaxChannels);
+  iwm_scan_config cfg{};
+  cfg.flags = htole32(IWM_SCAN_CONFIG_FLAG_ACTIVATE |
+                      IWM_SCAN_CONFIG_FLAG_ALLOW_CHUB_REQS |
+                      IWM_SCAN_CONFIG_FLAG_SET_TX_CHAINS |
+                      IWM_SCAN_CONFIG_FLAG_SET_RX_CHAINS |
+                      IWM_SCAN_CONFIG_FLAG_SET_AUX_STA_ID |
+                      IWM_SCAN_CONFIG_FLAG_SET_ALL_TIMES |
+                      IWM_SCAN_CONFIG_FLAG_SET_CHANNEL_FLAGS |
+                      IWM_SCAN_CONFIG_FLAG_SET_LEGACY_RATES |
+                      IWM_SCAN_CONFIG_FLAG_SET_MAC_ADDR |
+                      IWM_SCAN_CONFIG_FLAG_CLEAR_FRAGMENTED |
+                      IWM_SCAN_CONFIG_N_CHANNELS(static_cast<uint32_t>(nchan)));
+  const uint8_t tx = valid_tx_ant();
+  const uint8_t rx = valid_rx_ant();
+  cfg.tx_chains = htole32(tx);
+  cfg.rx_chains = htole32(rx);
+  cfg.legacy_rates = htole32(rates | IWM_SCAN_CONFIG_SUPPORTED_RATE(rates));
+  cfg.out_of_channel_time = 0;
+  cfg.suspend_time = 0;
+  cfg.dwell_active = 10;
+  cfg.dwell_passive = 110;
+  cfg.dwell_fragmented = 44;
+  cfg.dwell_extended = 90;
+  std::memcpy(cfg.mac_addr, _hw_mac.data(), 6);
+  cfg.bcast_sta_id = IWM_AUX_STA_ID;
+  cfg.channel_flags = 0;
+
+  /* Reference iwm_config_umac_scan always sends the full 52-entry channel
+   * array (8265 TLV 31 N_SCAN_CHANNELS=52), with trailing entries zero and
+   * N_CHANNELS(n) naming the valid prefix. */
+  std::vector<uint8_t> buf(sizeof(cfg) + kScanCfgMaxChannels, 0);
+  std::memcpy(buf.data(), &cfg, sizeof(cfg));
+  std::memcpy(buf.data() + sizeof(cfg), channels.data(), nchan);
+  _log("SCAN_CFG: channels=" + std::to_string(channels.size()) +
+       " tx=" + std::to_string(tx) + " rx=" + std::to_string(rx));
+  return send_cmd(IWM_WIDE_ID(IWM_LONG_GROUP, IWM_SCAN_CFG_CMD), buf.data(), buf.size(), false) == 0;
+}
+
 bool IwmDevice::send_mcast_filter_pass_all() {
   iwm_mcast_filter_cmd cmd{};
   cmd.filter_own = 0;
@@ -2130,8 +2213,10 @@ bool IwmDevice::start(std::string &error) {
     }
   }
 
-  /* LAR regulatory init ("ZZ" world domain) */
+  /* LAR regulatory init ("ZZ" world domain), then the UMAC scan config the
+   * reference sends before enabling the monitor queue. */
   send_mcc_update("ZZ");
+  if (!send_umac_scan_cfg()) { error = "SCAN_CFG failed"; return false; }
 
   /* Enable monitor inject TX queue BEFORE ADD_STA(monitor): 9000 FW asserts 0x21A0
    * if ADD_STA references a queue bit in tfd_queue_msk that SCD_QUEUE_CFG hasn't enabled yet. */
@@ -2451,6 +2536,7 @@ bool IwmDevice::recover(std::string &error) {
     }
   }
   send_mcc_update("ZZ");
+  if (!send_umac_scan_cfg()) { error = "SCAN_CFG failed"; return false; }
   if (_country.size() == 2 && _country != "ZZ" && _country != "00") {
     set_country(_country);
   }

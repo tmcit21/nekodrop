@@ -316,6 +316,7 @@ constexpr unsigned IWM_UCODE_TLV_API_STA_TYPE           = 30;
 constexpr unsigned IWM_UCODE_TLV_API_QUOTA_LOW_LATENCY  = 38;
 
 constexpr unsigned IWM_UCODE_TLV_CAPA_LAR_SUPPORT       = 1;
+constexpr unsigned IWM_UCODE_TLV_CAPA_UMAC_SCAN         = 2;
 constexpr unsigned IWM_UCODE_TLV_CAPA_DQA_SUPPORT       = 12;
 constexpr unsigned IWM_UCODE_TLV_CAPA_LAR_MULTI_MCC     = 29;
 constexpr unsigned IWM_UCODE_TLV_CAPA_SOC_LATENCY_SUPPORT = 37;
@@ -363,6 +364,7 @@ constexpr uint8_t IWM_MAC_CONTEXT_CMD                = 0x28;
 constexpr uint8_t IWM_BINDING_CONTEXT_CMD            = 0x2B;
 constexpr uint8_t IWM_TIME_QUOTA_CMD                 = 0x2C;
 constexpr uint8_t IWM_FW_PAGING_BLOCK_CMD            = 0x4F; /* LONG_GROUP */
+constexpr uint8_t IWM_SCAN_CFG_CMD                   = 0x0C; /* LONG_GROUP */
 constexpr uint8_t IWM_PHY_CONFIGURATION_CMD          = 0x6A;
 constexpr uint8_t IWM_CALIB_RES_NOTIF_PHY_DB         = 0x6B;
 constexpr uint8_t IWM_PHY_DB_CMD                     = 0x6C;
@@ -402,6 +404,57 @@ constexpr uint32_t IWM_HW_ADDR1_PCIE_8000            = 0x8E;
 constexpr uint32_t IWM_NVM_LAR_OFFSET_8000_OLD       = 0x4C7;
 constexpr uint32_t IWM_NVM_LAR_OFFSET_8000           = 0x507;
 constexpr uint16_t IWM_NVM_LAR_ENABLED_8000          = 0x7;
+constexpr uint16_t IWM_NVM_CHANNEL_VALID             = 1u << 0;
+
+/* UMAC scan configuration (SCAN_CONFIG_DB_CMD_API_S) */
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_ACTIVATE        = 1u << 0;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_ALLOW_CHUB_REQS = 1u << 3;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_SET_TX_CHAINS   = 1u << 8;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_SET_RX_CHAINS   = 1u << 9;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_SET_AUX_STA_ID  = 1u << 10;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_SET_ALL_TIMES   = 1u << 11;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_SET_CHANNEL_FLAGS = 1u << 13;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_SET_LEGACY_RATES = 1u << 14;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_SET_MAC_ADDR    = 1u << 15;
+constexpr uint32_t IWM_SCAN_CONFIG_FLAG_CLEAR_FRAGMENTED = 1u << 17;
+
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_6M              = 1u << 0;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_9M              = 1u << 1;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_12M             = 1u << 2;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_18M             = 1u << 3;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_24M             = 1u << 4;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_36M             = 1u << 5;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_48M             = 1u << 6;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_54M             = 1u << 7;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_1M              = 1u << 8;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_2M              = 1u << 9;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_5M              = 1u << 10;
+constexpr uint32_t IWM_SCAN_CONFIG_RATE_11M             = 1u << 11;
+
+constexpr uint32_t IWM_SCAN_CONFIG_N_CHANNELS(uint32_t n) {
+  return (n & 0x3Fu) << 26;
+}
+constexpr uint32_t IWM_SCAN_CONFIG_SUPPORTED_RATE(uint32_t rate) {
+  return (rate & 0x0FFFu) << 16;
+}
+
+struct iwm_scan_config {
+  uint32_t flags;
+  uint32_t tx_chains;
+  uint32_t rx_chains;
+  uint32_t legacy_rates;
+  uint32_t out_of_channel_time;
+  uint32_t suspend_time;
+  uint8_t dwell_active;
+  uint8_t dwell_passive;
+  uint8_t dwell_fragmented;
+  uint8_t dwell_extended;
+  uint8_t mac_addr[6];
+  uint8_t bcast_sta_id;
+  uint8_t channel_flags;
+  /* channel_array follows the 36-byte header in the command buffer */
+};
+static_assert(sizeof(iwm_scan_config) == 36);
 
 /* PHY DB types */
 constexpr uint16_t IWM_PHY_DB_CFG                    = 1;

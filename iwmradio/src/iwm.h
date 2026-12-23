@@ -186,6 +186,7 @@ private:
   bool send_binding(uint32_t action);
   bool add_monitor_sta();
   bool send_mcc_update(const char alpha2[2]);
+  bool send_umac_scan_cfg();
   bool send_mcast_filter_pass_all();
   bool send_mac_power();
   bool send_time_quota();
@@ -262,6 +263,7 @@ private:
   bool _cmd_failed = false;
   std::vector<uint8_t> _cmd_resp;
   std::vector<PhyDbEntry> _phy_db;
+  std::vector<uint8_t> _scan_channels; /* valid 8000 channels from NVM regulatory */
 
   /* Active monitor state */
   uint8_t _channel = 149;
