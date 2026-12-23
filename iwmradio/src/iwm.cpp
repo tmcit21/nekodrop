@@ -629,12 +629,18 @@ bool IwmDevice::alloc_rings(std::string &error) {
   _fw_dma = _dma.alloc(kFwChunkMax, 4096);
   _sched_dma = _dma.alloc(IWM_MAX_QUEUES * sizeof(iwm_agn_scd_bc_tbl), 1024);
   _kw_dma = _dma.alloc_page();
-  _large_cmd_dma = _dma.alloc_page();
+  for (auto &large : _large_cmd_dma) {
+    large = _dma.alloc_page();
+    if (!large) {
+      error = "failed to allocate large command DMA page";
+      return false;
+    }
+  }
 
   _rx_free = _dma.alloc(IWM_RX_MQ_RING_COUNT * sizeof(uint64_t), 256);
   _rx_used = _dma.alloc(IWM_RX_MQ_RING_COUNT * sizeof(uint32_t), 256);
   _rx_stat = _dma.alloc(sizeof(iwm_rb_status), 16);
-  if (!_fw_dma || !_sched_dma || !_kw_dma || !_large_cmd_dma || !_rx_free || !_rx_used || !_rx_stat) {
+  if (!_fw_dma || !_sched_dma || !_kw_dma || !_rx_free || !_rx_used || !_rx_stat) {
     error = "failed to allocate core DMA buffers";
     return false;
   }
@@ -776,7 +782,15 @@ bool IwmDevice::load_ucode_wait_alive(IwmUcodeType type, std::string &error) {
     error = std::string("nic_init failed before ") + tname;
     return false;
   }
+  /* Clear the rfkill/CMD_BLOCKED handshake bits before loading each ucode
+   * (matches iwm_start_fw in ForbiddenItlwm-AC8260). The previous driver may
+   * leave them set across a handoff. */
+  wr(IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_SW_BIT_RFKILL);
+  wr(IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_DRV_GP1_BIT_CMD_BLOCKED);
+  wr(IWM_CSR_INT, 0xFFFFFFFFu);
   enable_fwload_interrupt();
+  wr(IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_SW_BIT_RFKILL);
+  wr(IWM_CSR_UCODE_DRV_GP1_CLR, IWM_CSR_UCODE_SW_BIT_RFKILL);
 
   _alive_seen = false;
   _alive_ok = false;
@@ -1036,7 +1050,9 @@ int IwmDevice::send_cmd(uint32_t cmd_id, const void *data, size_t len, bool want
   if (hdrlen + len > 4092) return -2;
 
   const uint16_t idx = _cmdq.cur;
-  DmaBuf buf = (len > datasz) ? _large_cmd_dma : _cmdq.cmd_buf[idx];
+  DmaBuf buf = (len > datasz)
+                   ? _large_cmd_dma[_large_cmd_idx++ % _large_cmd_dma.size()]
+                   : _cmdq.cmd_buf[idx];
   auto *devcmd = reinterpret_cast<iwm_device_cmd *>(buf.va);
 
   uint8_t *dst = nullptr;
@@ -1702,7 +1718,8 @@ bool IwmDevice::add_aux_sta() {
   return true;
 }
 
-bool IwmDevice::send_phy_ctxt(unsigned phy_id, uint8_t channel, unsigned width_mhz, uint32_t action) {
+bool IwmDevice::send_phy_ctxt(unsigned phy_id, uint8_t channel, unsigned width_mhz, uint32_t action,
+                              uint8_t chains_override) {
   const bool is_2g = (channel <= 14);
   uint8_t width = (width_mhz >= 80 && !is_2g) ? IWM_PHY_VHT_CHANNEL_MODE80
                   : (width_mhz >= 40)         ? IWM_PHY_VHT_CHANNEL_MODE40
@@ -1719,7 +1736,8 @@ bool IwmDevice::send_phy_ctxt(unsigned phy_id, uint8_t channel, unsigned width_m
   }
 
   const uint8_t rx_ant = valid_rx_ant();
-  const uint8_t chains = (rx_ant & (rx_ant - 1)) ? 2 : 1;
+  const uint8_t auto_chains = (rx_ant & (rx_ant - 1)) ? 2 : 1;
+  const uint8_t chains = chains_override ? chains_override : auto_chains;
   const uint32_t rxchain = (uint32_t(rx_ant) << IWM_PHY_RX_CHAIN_VALID_POS) |
                            (uint32_t(chains) << IWM_PHY_RX_CHAIN_CNT_POS) |
                            (uint32_t(chains) << IWM_PHY_RX_CHAIN_MIMO_CNT_POS);
@@ -2036,26 +2054,42 @@ bool IwmDevice::start(std::string &error) {
   if (!send_phy_cfg(IwmUcodeType::Init)) { error = "INIT PHY_CFG failed"; return false; }
 
   /* ForbiddenItlwm-AC8260 does not wait for INIT_COMPLETE on 8000; it sleeps
-   * 2 s after PHY_CFG and proceeds with whatever PHY_DB data arrived. The
-   * 8260/8265 INIT image does not post INIT_COMPLETE reliably here. */
-  const bool init_done = _is_8000
-      ? wait_for([&] { return _calib_seen; }, 5000)
-      : wait_for([&] { return _init_complete; }, 4000);
-  if (!init_done) {
-    if (_is_8000) {
-      error = "timeout waiting for 8000 PHY_DB calibration (got " +
-              std::to_string(_phy_db.size()) + " sections)";
-    } else {
-      error = "timeout waiting for INIT_COMPLETE_NOTIF (got " +
-              std::to_string(_phy_db.size()) + " PHY_DB sections)";
-    }
-    dump_fw_error();
-    return false;
-  }
+   * a fixed 2 s after PHY_CFG and proceeds with whatever PHY_DB data arrived.
+   * The 8260/8265 INIT image does not post INIT_COMPLETE reliably here, and
+   * stopping at the first PHY_DB notification would leave only part of the
+   * calibration sections (the four observed sections need at least two RX
+   * buffer rounds). Poll for the full 2 s window, then require the mandatory
+   * CFG and CALIB_NCH sections. */
   if (_is_8000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline && !_fw_error) {
+      if (poll_once(nullptr) < 0) break;
+      delay_us(500);
+    }
+    bool have_cfg = false, have_calib = false, have_txp = false;
+    for (const auto &e : _phy_db) {
+      if (e.type == IWM_PHY_DB_CFG) have_cfg = true;
+      if (e.type == IWM_PHY_DB_CALIB_NCH) have_calib = true;
+      if (e.type == IWM_PHY_DB_CALIB_CHG_TXP) have_txp = true;
+    }
+    if (_fw_error || !have_cfg || !have_calib) {
+      error = "8000 PHY_DB calibration incomplete (got " +
+              std::to_string(_phy_db.size()) + " sections; CFG=" +
+              (have_cfg ? "yes" : "no") + " CALIB_NCH=" +
+              (have_calib ? "yes" : "no") + ")";
+      dump_fw_error();
+      return false;
+    }
+    if (!have_txp) _log("WARN: no TXP PHY_DB section received on 8000");
     _log("STAGE 3A OK: 8000 PHY_DB calibration collected (" +
          std::to_string(_phy_db.size()) + " sections)");
   } else {
+    if (!wait_for([&] { return _init_complete; }, 4000)) {
+      error = "timeout waiting for INIT_COMPLETE_NOTIF (got " +
+              std::to_string(_phy_db.size()) + " PHY_DB sections)";
+      dump_fw_error();
+      return false;
+    }
     _log("STAGE 3A OK: INIT_COMPLETE received! Collected " +
          std::to_string(_phy_db.size()) + " PHY_DB sections");
   }
@@ -2077,7 +2111,7 @@ bool IwmDevice::start(std::string &error) {
 
   /* Add the 3 initial PHY contexts (hal_iwm iwm_init_hw does this before monitor/run) */
   for (unsigned i = 0; i < IWM_NUM_PHY_CTX; i++) {
-    if (!send_phy_ctxt(i, 1, 20, IWM_FW_CTXT_ACTION_ADD)) {
+    if (!send_phy_ctxt(i, 1, 20, IWM_FW_CTXT_ACTION_ADD, _is_8000 ? 1 : 0)) {
       error = "initial PHY_CONTEXT_CMD(ADD) #" + std::to_string(i) + " failed";
       return false;
     }
@@ -2339,7 +2373,8 @@ bool IwmDevice::recover(std::string &error) {
     error = "proxy unavailable";
     return false;
   }
-  _log("=== Recovering Intel 9560 firmware in-process ===");
+  _log(std::string("=== Recovering Intel ") + (_is_8000 ? "8265" : "9560") +
+       " firmware in-process ===");
   _fw_error = false;
   _tx_trace = {};
   _tx_trace_pos = 0;
@@ -2359,15 +2394,30 @@ bool IwmDevice::recover(std::string &error) {
   }
   _init_complete = false;
   _calib_seen = false;
+  _phy_db.clear();
   if (!load_ucode_wait_alive(IwmUcodeType::Init, error)) return false;
   if (!send_sf_config(IWM_SF_INIT_OFF)) { error = "recover INIT SF_CFG failed"; return false; }
   if (!send_tx_ant_cfg()) { error = "recover INIT TX_ANT_CFG failed"; return false; }
   if (!send_phy_cfg(IwmUcodeType::Init)) { error = "recover INIT PHY_CFG failed"; return false; }
-  const bool recover_init_done = _is_8000
-      ? wait_for([&] { return _calib_seen; }, 5000)
-      : wait_for([&] { return _init_complete; }, 4000);
-  if (!recover_init_done) {
-    error = _is_8000 ? "recover PHY_DB calibration timeout" : "recover INIT_COMPLETE timeout";
+  if (_is_8000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline && !_fw_error) {
+      if (poll_once(nullptr) < 0) break;
+      delay_us(500);
+    }
+    bool have_cfg = false, have_calib = false;
+    for (const auto &e : _phy_db) {
+      if (e.type == IWM_PHY_DB_CFG) have_cfg = true;
+      if (e.type == IWM_PHY_DB_CALIB_NCH) have_calib = true;
+    }
+    if (_fw_error || !have_cfg || !have_calib) {
+      error = "recover PHY_DB calibration incomplete (got " +
+              std::to_string(_phy_db.size()) + " sections)";
+      dump_fw_error();
+      return false;
+    }
+  } else if (!wait_for([&] { return _init_complete; }, 4000)) {
+    error = "recover INIT_COMPLETE timeout";
     dump_fw_error();
     return false;
   }
@@ -2384,7 +2434,7 @@ bool IwmDevice::recover(std::string &error) {
   if (!send_dqa_enable()) { error = "DQA_ENABLE failed"; return false; }
   if (!add_aux_sta()) { error = "ADD_AUX_STA failed"; return false; }
   for (unsigned i = 0; i < IWM_NUM_PHY_CTX; i++) {
-    if (!send_phy_ctxt(i, 1, 20, IWM_FW_CTXT_ACTION_ADD)) {
+    if (!send_phy_ctxt(i, 1, 20, IWM_FW_CTXT_ACTION_ADD, _is_8000 ? 1 : 0)) {
       error = "PHY_CONTEXT(ADD) failed";
       return false;
     }

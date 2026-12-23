@@ -180,7 +180,8 @@ private:
   bool send_soc_conf();
   bool send_dqa_enable();
   bool add_aux_sta();
-  bool send_phy_ctxt(unsigned phy_id, uint8_t channel, unsigned width_mhz, uint32_t action);
+  bool send_phy_ctxt(unsigned phy_id, uint8_t channel, unsigned width_mhz, uint32_t action,
+                     uint8_t chains_override = 0);
   bool send_mac_ctxt(uint32_t action, const uint8_t mac[6]);
   bool send_binding(uint32_t action);
   bool add_monitor_sta();
@@ -224,7 +225,11 @@ private:
   DmaBuf _kw_dma;
   DmaBuf _sched_dma;
   DmaBuf _fw_dma;
-  DmaBuf _large_cmd_dma;
+  /* Oversized commands (PHY_DB sections) are sent asynchronously on 8000.
+   * Keep a small pool so one command's payload cannot overwrite another's
+   * while the firmware is still reading it. */
+  std::array<DmaBuf, 4> _large_cmd_dma{};
+  unsigned _large_cmd_idx = 0;
 
   /* FW paging */
   std::vector<DmaBuf> _paging_blocks;
