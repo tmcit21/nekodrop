@@ -75,7 +75,7 @@ $WifiChips = @{
   '8086:24FB' = @('intel-old', 'Intel Wireless-AC 3168')
   '8086:24F3' = @('intel-old', 'Intel Wireless-AC 8260')
   '8086:24F4' = @('intel-old', 'Intel Wireless-AC 8260')
-  '8086:24FD' = @('intel-old', 'Intel Wireless-AC 8265')
+  '8086:24FD' = @('supported-iwm', 'Intel Wireless-AC 8265 (8000, experimental)')
   '8086:2526' = @('intel-old', 'Intel Wireless-AC 9260')
   '8086:9DF0' = @('intel-old', 'Intel Wireless-AC 9560 (8th/9th gen Core)')
   '8086:A370' = @('supported-iwm', 'Intel Wireless-AC 9560 (9000, experimental)')
@@ -146,7 +146,7 @@ $WifiChips = @{
 # kind -> what the report says, and a hint for the reader (may be empty).
 $WifiKinds = @{
   'supported'     = @('supported by nekodrop', '')
-  'supported-iwm' = @('supported by nekodrop (experimental, on-demand AirDrop; built-in Intel 9000-series iwm backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. Please post a diagnostic report in an issue whether it works or not.')
+  'supported-iwm' = @('supported by nekodrop (experimental, on-demand AirDrop; built-in Intel 8000/9000-series iwm backend)', 'Windows keeps Wi-Fi normally; nekodrop takes the card only during AirDrop transfers. Please post a diagnostic report in an issue whether it works or not.')
   'lan-share-only' = @('not supported for AirDrop; LAN-share-only mode is available', 'Keep the Windows Wi-Fi driver. Xiaomi HyperOS Share uses the normal LAN; nekodrop must not take over this card.')
   'supported-mtk' = @('supported by nekodrop (5 GHz Wi-Fi beside AirDrop, or on-demand; built-in MediaTek backend)', 'Joins 5 GHz Wi-Fi beside AirDrop, or runs on demand while Windows keeps Wi-Fi.')
   'supported-mt7925' = @('supported by nekodrop (5 GHz Wi-Fi beside AirDrop, or on-demand; built-in MediaTek MT7925 backend)', 'Joins 5 GHz Wi-Fi beside AirDrop, or runs on demand while Windows keeps Wi-Fi.')
@@ -240,7 +240,7 @@ function Test-KnownWifiId([string]$InstanceId) {
 # The supported-card check: exact Intel, Realtek, MediaTek and TP-Link USB IDs,
 # with a 4-hex boundary so a 5-digit device ID (e.g. DEV_43F01, DEV_C8520 or
 # PID_01500) can never match.
-$SupportedCardPattern = '^(?:PCI\\(?:VEN_8086&DEV_(' + ($SupportedIntelIds -join '|') + ')|VEN_8086&DEV_272B|VEN_8086&DEV_A370|VEN_10EC&DEV_(C852|C822|C821|B852|B85B|8922|892B)|VEN_14C3&DEV_(7902|7920|7961|0608|7922|0616|7925|0717|7927|6639|0738)|VEN_0B48&DEV_7922)|USB\\(?:VID_2357&PID_0150|VID_0BDA&PID_C820|VID_0BDA&PID_C811))(?=&|\\|$)'
+$SupportedCardPattern = '^(?:PCI\\(?:VEN_8086&DEV_(' + ($SupportedIntelIds -join '|') + ')|VEN_8086&DEV_272B|VEN_8086&DEV_A370|VEN_8086&DEV_24FD|VEN_10EC&DEV_(C852|C822|C821|B852|B85B|8922|892B)|VEN_14C3&DEV_(7902|7920|7961|0608|7922|0616|7925|0717|7927|6639|0738)|VEN_0B48&DEV_7922)|USB\\(?:VID_2357&PID_0150|VID_0BDA&PID_C820|VID_0BDA&PID_C811))(?=&|\\|$)'
 # 8086:7740 is the Arrow Lake CNVi slot. Which radio module sits on it (AX203
 # HR, AX211 GF, BE201/BE211 Wi-Fi 7) the radio only reads at bring-up, so the
 # card failed there with "unsupported card: Bz with RF type ..." (#30). Intel's
@@ -657,7 +657,7 @@ if ($SelfTest) {
   function Ascii([string]$s) { return ("$s" -cmatch '^[\x09\x0A\x0D\x20-\x7E]*$') }
 
   # Exact supported IDs with a 4-hex boundary.
-  if ($SupportedCardPattern -ne '^(?:PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40|E440)|VEN_8086&DEV_272B|VEN_8086&DEV_A370|VEN_10EC&DEV_(C852|C822|C821|B852|B85B|8922|892B)|VEN_14C3&DEV_(7902|7920|7961|0608|7922|0616|7925|0717|7927|6639|0738)|VEN_0B48&DEV_7922)|USB\\(?:VID_2357&PID_0150|VID_0BDA&PID_C820|VID_0BDA&PID_C811))(?=&|\\|$)') {
+  if ($SupportedCardPattern -ne '^(?:PCI\\(?:VEN_8086&DEV_(43F0|A0F0|02F0|06F0|34F0|3DF0|4DF0|2723|2725|7A70|7AF0|51F0|51F1|54F0|7F70|7740|A840|7E40|E440)|VEN_8086&DEV_272B|VEN_8086&DEV_A370|VEN_8086&DEV_24FD|VEN_10EC&DEV_(C852|C822|C821|B852|B85B|8922|892B)|VEN_14C3&DEV_(7902|7920|7961|0608|7922|0616|7925|0717|7927|6639|0738)|VEN_0B48&DEV_7922)|USB\\(?:VID_2357&PID_0150|VID_0BDA&PID_C820|VID_0BDA&PID_C811))(?=&|\\|$)') {
     $fail += "supported-card pattern changed: $SupportedCardPattern"
   }
   foreach ($mtkDev in '7902', '7920', '7961', '0608', '7922', '0616') {
@@ -776,6 +776,14 @@ if ($SelfTest) {
   if ('PCI\VEN_8086&DEV_A3700&SUBSYS_00348086' -match $SupportedCardPattern -or (Classify-WifiCard 'PCI\VEN_8086&DEV_A3700&SUBSYS_00348086').Kind -eq 'supported-iwm') {
     $fail += '5-digit device ID DEV_A3700 matched as Intel 9560 (iwm)'
   }
+  foreach ($okIwm8265 in 'PCI\VEN_8086&DEV_24FD&SUBSYS_00108086&REV_78\4&3B0F2F8C&0&00E0', 'pci\ven_8086&dev_24fd', 'PCI\VEN_8086&DEV_24FD') {
+    if ($okIwm8265 -notmatch $SupportedCardPattern) { $fail += "$okIwm8265 not accepted" }
+    $ic = Classify-WifiCard $okIwm8265
+    if ($ic.Kind -ne 'supported-iwm' -or $ic.Chip -ne 'Intel Wireless-AC 8265 (8000, experimental)') { $fail += "$okIwm8265 classified as $($ic.Kind) / $($ic.Chip)" }
+  }
+  if ('PCI\VEN_8086&DEV_24FD0&SUBSYS_00108086' -match $SupportedCardPattern -or (Classify-WifiCard 'PCI\VEN_8086&DEV_24FD0&SUBSYS_00108086').Kind -eq 'supported-iwm') {
+    $fail += '5-digit device ID DEV_24FD0 matched as Intel 8265 (iwm)'
+  }
 
   # A laptop with an unsupported Realtek RTL8852AE that has no driver yet (so no
   # adapter and no class), its Realtek Ethernet chip, a Wi-Fi Direct virtual adapter and TAP.
@@ -837,8 +845,8 @@ if ($SelfTest) {
   foreach ($want in 'Intel BE200 (Wi-Fi 7)', 'supported by nekodrop (experimental, Concurrent Wi-Fi beside AirDrop or on-demand', 'an Intel device ID nekodrop does not know', 'Qualcomm WCN6855', 'Broadcom BCM4360') {
     if (-not $msg.Contains($want)) { $fail += "message lacks '$want'" }
   }
-  $old = Dev 'PCI\VEN_8086&DEV_24FD&SUBSYS_10108086&REV_78\4&1' 'Intel(R) Dual Band Wireless-AC 8265'
-  if ((Classify-WifiCard $old.InstanceId).Kind -ne 'intel-old' -or (Test-SupportedWifiCard $old)) { $fail += '8086:24FD must be named and refused' }
+  $old = Dev 'PCI\VEN_8086&DEV_24F3&SUBSYS_00108086&REV_78\4&1' 'Intel(R) Dual Band Wireless-AC 8260'
+  if ((Classify-WifiCard $old.InstanceId).Kind -ne 'intel-old' -or (Test-SupportedWifiCard $old)) { $fail += '8086:24F3 must be named and refused' }
   if ((Format-UnsupportedCardMessage @($old)).Contains('post this report')) { $fail += 'an older Intel card still asks for an issue' }
   if ((Classify-WifiCard 'PCI\VEN_8086&DEV_272B&SUBSYS_00F48086').Kind -ne 'intel-be-exp') {
     $fail += '8086:272B not classified as intel-be-exp'

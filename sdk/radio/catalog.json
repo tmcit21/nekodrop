@@ -84,6 +84,10 @@
       "backend": "iwxradio",
       "family": "AX201 / 9560 (Qu/QuZ)"
     },
+    "PCI:8086:24FD": {
+      "backend": "iwmradio",
+      "family": "Wireless-AC 8265 (8000, experimental)"
+    },
     "PCI:8086:2723": {
       "backend": "iwxradio",
       "family": "AX200"

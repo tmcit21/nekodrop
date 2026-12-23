@@ -576,6 +576,14 @@ pub fn build_radio_launch_with_width(start: &RadioStart, width: i32) -> RadioLau
             }
         }
         ChipKind::Iwm => {
+            /* The iwm daemon defaults to 8086:A370 (9560/9000 firmware);
+             * pass the profile's PCI ID so 8265 (8086:24FD, 8000/8265
+             * firmware) opens the right card and image. */
+            args.push("--device".to_string());
+            args.push(format!(
+                "{}:{}",
+                adapted.profile.vendor_id, adapted.profile.device_id
+            ));
             if let Some(c) = adapted.firmware_country() {
                 args.push("--country".to_string());
                 args.push(c.to_string());
@@ -861,6 +869,83 @@ mod tests {
             assert!(!chip_exe_name(chip).is_empty());
             assert!(vendor_of(chip).is_some());
         }
+    }
+
+    #[test]
+    fn iwm_launch_passes_device_id() {
+        let iwm8265 = match_active(
+            r"PCI\VEN_8086&DEV_24FD&SUBSYS_00108086&REV_78\4&3B0F2F8C&0&00E0",
+        )
+        .expect("8086:24FD must be active");
+        assert_launch(
+            &plan(
+                iwm8265.clone(),
+                44,
+                "US",
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            "nekodrop-radio-iwm.exe",
+            &[
+                "44",
+                "--width",
+                "80",
+                "--device",
+                "8086:24FD",
+                "--country",
+                "US",
+            ],
+        );
+        assert_launch(
+            &plan(
+                iwm8265,
+                6,
+                "ZZ",
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            "nekodrop-radio-iwm.exe",
+            &["6", "--width", "20", "--device", "8086:24FD"],
+        );
+
+        let iwm9560 = match_active(
+            r"PCI\VEN_8086&DEV_A370&SUBSYS_00348086&REV_10\3&11583659&0&A3",
+        )
+        .expect("8086:A370 must be active");
+        assert_launch(
+            &plan(
+                iwm9560,
+                44,
+                "US",
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            "nekodrop-radio-iwm.exe",
+            &[
+                "44",
+                "--width",
+                "80",
+                "--device",
+                "8086:A370",
+                "--country",
+                "US",
+            ],
+        );
     }
 
     #[test]

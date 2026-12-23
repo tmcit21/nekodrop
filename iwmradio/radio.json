@@ -1,7 +1,7 @@
 {
   "api": 1,
   "id": "nekodrop-iwmradio",
-  "name": "Intel Wireless-AC 9560 (iwmradio)",
+  "name": "Intel Wireless-AC 8265/9560 (iwmradio)",
   "version": "1.0.0",
   "author": "LLuptak",
   "exe": "nekodrop-radio-iwm.exe",
@@ -20,6 +20,15 @@
       "deviceId": "A370",
       "vendorName": "Intel",
       "familyName": "Wireless-AC 9560 (9000, experimental)",
+      "vendorProviderPatterns": ["Intel", "Killer", "Rivet Networks"],
+      "minBarBytes": "0x2000"
+    },
+    {
+      "bus": "pcie",
+      "vendorId": "8086",
+      "deviceId": "24FD",
+      "vendorName": "Intel",
+      "familyName": "Wireless-AC 8265 (8000, experimental)",
       "vendorProviderPatterns": ["Intel", "Killer", "Rivet Networks"],
       "minBarBytes": "0x2000"
     }

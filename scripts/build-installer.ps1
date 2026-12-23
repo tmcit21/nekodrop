@@ -60,12 +60,12 @@ if ($Offline -or $wpf -or $BundleFirmware) {
   Copy-Item "$rtw89Build\firmware\rtw8922a_fw*.bin" "$stage\radio\firmware\"
 }
 
-'radio (Intel Wireless-AC 9560 / iwm)'
+'radio (Intel Wireless-AC 8265 / 9560 / iwm)'
 & "$PSScriptRoot\build-radio-iwm.ps1" | Out-Null
 $iwmBuild = "$repo\build\iwmradio"
 Copy-Item "$iwmBuild\nekodrop-radio-iwm.exe" "$stage\radio\"
 if ($Offline -or $wpf -or $BundleFirmware) {
-  Copy-Item "$iwmBuild\firmware\iwlwifi-9000-pu-b0-jf-b0-46.ucode" "$stage\radio\firmware\"
+  Copy-Item "$iwmBuild\firmware\iwlwifi-9000-pu-b0-jf-b0-46.ucode", "$iwmBuild\firmware\iwlwifi-8265-36.ucode" "$stage\radio\firmware\"
 }
 
 'radio (MediaTek MT7902)'

@@ -68,7 +68,7 @@ public sealed class IwxChip : IChipModule
         s.Profile.RadioFamily is { Length: > 0 } family ? ["--family", family] : [];
 }
 
-/// <summary>Intel 9000-series (Wireless-AC 9560, 8086:A370, iwmradio/): on-demand monitor/inject, takes --country when known.</summary>
+/// <summary>Intel 8000/9000-series (Wireless-AC 8265 8086:24FD, 9560 8086:A370, iwmradio/): on-demand monitor/inject; passes the PCI ID and --country when known.</summary>
 public sealed class IwmChip : IChipModule
 {
     public ChipKind Kind => ChipKind.Iwm;
@@ -76,5 +76,14 @@ public sealed class IwmChip : IChipModule
     public string ExeName => "nekodrop-radio-iwm.exe";
     public ChipTraits Traits { get; } = new() { Stop = RadioStop.QuitCheckExit };
     public RadioOptions Supported(AdapterProfile profile) => RadioOptions.None;
-    public IEnumerable<string> ChipArgs(RadioStart s) => s.FirmwareCountry is { } c ? ["--country", c] : [];
+    public IEnumerable<string> ChipArgs(RadioStart s)
+    {
+        yield return "--device";
+        yield return $"{s.Profile.VendorId}:{s.Profile.DeviceId}";
+        if (s.FirmwareCountry is { } c)
+        {
+            yield return "--country";
+            yield return c;
+        }
+    }
 }
