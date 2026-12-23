@@ -50,6 +50,7 @@ int main(int argc, char **argv) {
   SetConsoleCtrlHandler(ctrl_handler, TRUE);
 
   std::string fw_path;
+  std::string country;
   uint16_t device_id = 0xA370; /* 8086:A370 = AC 9560; 8086:24FD = AC 8265 */
   uint8_t channel = 44;
   unsigned width = 80;
@@ -65,6 +66,10 @@ int main(int argc, char **argv) {
       const auto colon = v.find(':');
       if (colon != std::string::npos) v = v.substr(colon + 1);
       device_id = static_cast<uint16_t>(std::strtoul(v.c_str(), nullptr, 16));
+    }
+    else if (a == "--country" && i + 1 < argc) {
+      country = argv[++i];
+      for (char &c : country) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
     }
     else if (a == "--ch" && i + 1 < argc) channel = static_cast<uint8_t>(std::atoi(argv[++i]));
     else if (a == "--width" && i + 1 < argc) width = static_cast<unsigned>(std::atoi(argv[++i]));
@@ -95,6 +100,11 @@ int main(int argc, char **argv) {
     log("FAILED in start(): " + err);
     dev.stop();
     return 1;
+  }
+
+  if (country.size() == 2 && country != "ZZ" && country != "00") {
+    const bool ok = dev.set_country(country);
+    log(std::string("set_country(") + country + ") = " + (ok ? "ok" : "FAILED (continuing)"));
   }
 
   uint8_t mon_mac[6];
