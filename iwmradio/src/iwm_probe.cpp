@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Standalone bring-up probe for Intel Wireless-AC 9560 (PCI 8086:A370).
-// Verifies RX on Ch 6 (2.4 GHz) + Ch 44 (5 GHz EU AWDL) + raw TX injection completions.
+// Verifies RX + raw TX injection completions on the target channel (default
+// Ch 44, 5 GHz EU AWDL). Start on the target because a live cross-band change
+// after the MAC/binding is refused. --test-2g prepends the old Ch 6 beacon
+// smoke test.
 #include <windows.h>
 
 #include <atomic>
@@ -52,6 +55,7 @@ int main(int argc, char **argv) {
   unsigned width = 80;
   unsigned listen_sec = 8;
   bool tx_test = true;
+  bool test_2g = false;
 
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
@@ -67,6 +71,7 @@ int main(int argc, char **argv) {
     else if (a == "--sec" && i + 1 < argc) listen_sec = static_cast<unsigned>(std::atoi(argv[++i]));
     else if (a == "--tx-test") tx_test = true;
     else if (a == "--no-tx") tx_test = false;
+    else if (a == "--test-2g") test_2g = true;
   }
 
   auto log = [](const std::string &s) {
@@ -95,13 +100,6 @@ int main(int argc, char **argv) {
   uint8_t mon_mac[6];
   std::memcpy(mon_mac, dev.hw_mac().data(), 6);
   mon_mac[0] = (mon_mac[0] | 0x02u) & ~0x01u;
-
-  /* First verify live RX on Ch 6 (2.4 GHz, 20 MHz) for 3 seconds (guaranteed beacons!) */
-  if (!dev.start_monitor(6, 20, mon_mac)) {
-    log("FAILED in start_monitor(6, 20)");
-    dev.stop();
-    return 2;
-  }
 
   auto sniff_window = [&](uint8_t ch, unsigned w_mhz, unsigned secs) {
     uint64_t total_rx = 0, mgmt_rx = 0, data_rx = 0, awdl_rx = 0;
@@ -140,9 +138,7 @@ int main(int argc, char **argv) {
         " closed_rb=" + std::to_string(dev.rx_closed_rb()));
   };
 
-  sniff_window(6, 20, 3);
-
-  auto run_tx_test = [&](const char *label) {
+  auto run_tx_test = [&](const std::string &label) {
     if (!tx_test || !dev.healthy()) return;
     const uint32_t before = dev.tx_resp_count();
     uint8_t pkt[40]{};
@@ -169,17 +165,32 @@ int main(int argc, char **argv) {
     if (done < static_cast<uint32_t>(sent)) dev.dump_tx_debug();
   };
 
-  run_tx_test("Ch 6");
+  /* Start on the target channel by default. A live cross-band change after the
+   * binding is refused by the firmware, so testing 5 GHz AWDL must start on
+   * the 5 GHz channel. --test-2g keeps the old 2.4 GHz beacon smoke test. */
+  const uint8_t first_ch = test_2g ? 6 : channel;
+  const unsigned first_w = test_2g ? 20 : width;
+  if (!dev.start_monitor(first_ch, first_w, mon_mac)) {
+    log("FAILED in start_monitor(" + std::to_string(first_ch) + ", " + std::to_string(first_w) + ")");
+    dev.stop();
+    return 2;
+  }
 
-  /* Switch to target 5 GHz channel (default Ch 44 EU AWDL) and test TX + RX */
-  if (dev.healthy()) {
-    log("Switching to Ch " + std::to_string(channel) + " @ " + std::to_string(width) + " MHz...");
-    if (!dev.set_channel(channel, width)) {
-      log("WARN: set_channel(" + std::to_string(channel) + ", " + std::to_string(width) +
-          ") failed, trying 20 MHz...");
-      dev.set_channel(channel, 20);
+  if (test_2g) {
+    sniff_window(6, 20, 3);
+    run_tx_test("Ch 6");
+    if (dev.healthy()) {
+      log("Switching to Ch " + std::to_string(channel) + " @ " + std::to_string(width) + " MHz...");
+      if (!dev.set_channel(channel, width)) {
+        log("WARN: set_channel(" + std::to_string(channel) + ", " + std::to_string(width) +
+            ") failed, trying 20 MHz...");
+        dev.set_channel(channel, 20);
+      }
     }
-    run_tx_test("Ch 44");
+  }
+
+  if (dev.healthy()) {
+    run_tx_test("Ch " + std::to_string(channel));
     sniff_window(channel, width, listen_sec);
   }
 
