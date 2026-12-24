@@ -227,9 +227,10 @@ private:
   DmaBuf _sched_dma;
   DmaBuf _fw_dma;
   /* Oversized commands (PHY_DB sections) are sent asynchronously on 8000.
-   * Keep a small pool so one command's payload cannot overwrite another's
-   * while the firmware is still reading it. */
-  std::array<DmaBuf, 4> _large_cmd_dma{};
+   * The 8265 sends 17 PHY_DB sections, 15 of them larger than one command
+   * slot (7 PAPD + 8 TXP). Keep enough pages so a whole replay burst gets a
+   * unique page and no payload can be overwritten while the firmware reads it. */
+  std::array<DmaBuf, 24> _large_cmd_dma{};
   unsigned _large_cmd_idx = 0;
 
   /* FW paging */

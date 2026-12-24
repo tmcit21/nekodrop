@@ -1616,6 +1616,9 @@ void IwmDevice::store_phy_db(const iwm_calib_res_notif_phy_db *notif, size_t pay
 }
 
 bool IwmDevice::send_phy_db_data() {
+  /* A full 8265 replay can contain 15 oversized commands (7 PAPD + 8 TXP).
+   * Start its own rotation so the whole burst gets unique pages. */
+  _large_cmd_idx = 0;
   /* Replay in standard order: CFG (1), CALIB_NCH (2), PAPD (4), TXP (5) */
   const uint16_t order[] = {IWM_PHY_DB_CFG, IWM_PHY_DB_CALIB_NCH,
                             IWM_PHY_DB_CALIB_CHG_PAPD, IWM_PHY_DB_CALIB_CHG_TXP};
@@ -2317,15 +2320,22 @@ bool IwmDevice::set_country(const std::string &alpha2) {
     cmd.mcc = htole16(static_cast<uint16_t>((uint16_t(uint8_t(alpha2[0])) << 8) | uint8_t(alpha2[1])));
     cmd.source_id = src;
     std::vector<uint8_t> resp;
-    if (send_cmd(IWM_MCC_UPDATE_CMD, &cmd, sizeof(cmd), true, &resp) == 0 &&
-        resp.size() >= sizeof(iwm_mcc_update_resp_v3)) {
+    const int err = send_cmd(IWM_MCC_UPDATE_CMD, &cmd, sizeof(cmd), true, &resp);
+    if (err == 0 && resp.size() >= sizeof(iwm_mcc_update_resp_v3)) {
       const auto *r = reinterpret_cast<const iwm_mcc_update_resp_v3 *>(resp.data());
       const uint16_t got = le16toh(r->mcc);
       char cc[3] = {char((got >> 8) & 0xFF), char(got & 0xFF), 0};
+      _log("MCC_UPDATE('" + alpha2 + "') source=" + std::to_string(src) +
+           " status=" + std::to_string(le32toh(r->status)) + " mcc='" + cc +
+           "' channels=" + std::to_string(le32toh(r->n_channels)) +
+           " resp=" + std::to_string(resp.size()));
       if (std::string(cc) == alpha2) {
         _log("LAR country set to '" + alpha2 + "' via source " + std::to_string(src));
         return true;
       }
+    } else {
+      _log("MCC_UPDATE('" + alpha2 + "') source=" + std::to_string(src) +
+           " failed err=" + std::to_string(err) + " resp=" + std::to_string(resp.size()));
     }
   }
   return false;
